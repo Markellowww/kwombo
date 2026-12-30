@@ -1,0 +1,4 @@
+gradlew text eol=lf
+*.bat text eol=crlf
+*.sql text eol=lf
+gradle/wrapper/gradle-wrapper.jar binary
