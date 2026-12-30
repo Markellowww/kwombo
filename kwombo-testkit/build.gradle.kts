@@ -8,4 +8,7 @@ dependencies {
     api(libs.testcontainers.junit.jupiter)
     api(libs.testcontainers.postgresql)
     api(libs.testcontainers.mysql)
+
+    // PG driver for PostgresSandboxIT (test scope only — testkit main stays driver-free, plan §3.2).
+    testImplementation(libs.postgresql.driver)
 }
