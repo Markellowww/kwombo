@@ -39,8 +39,15 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v4
+      - name: Verify Docker is available on the runner
+        run: |
+          docker version
+          docker info
+          ls -l /var/run/docker.sock
       - name: Integration tests (Testcontainers; ubuntu runners ship Docker)
-        run: ./gradlew integrationTest --no-daemon
+        # --info: on failure the console must contain Testcontainers strategy
+        # diagnostics (SLF4J binding is now present, see kwombo-testkit deps).
+        run: ./gradlew integrationTest --no-daemon --info
       - name: Upload test reports
         if: always()
         uses: actions/upload-artifact@v4

@@ -22,3 +22,7 @@ Thumbs.db
 # Logs / local
 *.log
 local.properties
+deps*.txt
+it-local.txt
+build-local.txt
+ci-artifacts/

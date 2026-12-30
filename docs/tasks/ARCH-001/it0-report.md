@@ -98,3 +98,53 @@
 - Проверка: `gradlew.bat build --no-daemon` — BUILD SUCCESSFUL; дополнительно
   `gradlew.bat clean build --no-daemon` — BUILD SUCCESSFUL (53 tasks executed, все unit-тесты
   реально прогнаны, не up-to-date). AC-2 по-прежнему требует Docker (CI/tester).
+
+## Фикс CI (цикл 2/3, 2026-12-30)
+
+**Симптом**: job «Integration tests (Docker)» (run 52747829892): `PostgresSandboxIT
+initializationError — IllegalStateException: Could not find a valid Docker environment`
+(DockerClientProviderStrategy.java:274), тест упал за 0.004s. В Standard error — только
+`SLF4J: Failed to load class "org.slf4j.impl.StaticLoggerBinder" ... NOP logger`.
+
+**Доказательства (дерево зависимостей `:kwombo-testkit:testRuntimeClasspath`, снято ДО фикса)**:
+- `org.testcontainers:testcontainers:1.21.3 -> org.slf4j:slf4j-api:1.7.36` — на test-classpath
+  testkit побеждал **slf4j-api 1.7.36**, а не каталожные 2.0.17 (в testkit не было ни явной
+  slf4j-api, ни constraint'а; 2.0.17 есть только в kwombo-core, который testkit не тянет).
+- **SLF4J binding отсутствовал вовсе** (ни slf4j-simple, ни logback) → NOP-логгер. Все
+  INFO/WARN-диагностики стратегий обнаружения Docker (`Accessing docker with ...`,
+  причины отказов ping) молча проглатывались — потому в отчёте CI нет НИ ОДНОЙ причины,
+  только финальное «Could not find a valid Docker environment». Сообщение
+  `StaticLoggerBinder` — это формат slf4j-api 1.7.x, что подтверждает версию на classpath.
+- docker-java-транспорт в порядке: `docker-java-api:3.4.2` +
+  `docker-java-transport-zerodep:3.4.2` (+ jna 5.13.0) присутствуют; docker-java-core у
+  Testcontainers зашейден — явный transport не требовался.
+- Полный лог CI и HTML-артефакт `integration-test-reports` скачаны и изучены: кроме NOP
+  трёх строк в stderr нет ничего — реальная причина отказа стратегий скрыта логгером.
+  Runner — ubuntu-26.04 (image 20261214.36), Docker на ubuntu-runner'ах предустановлен.
+
+**Изменения (минимальные, версии testcontainers НЕ менялись)**:
+1. `kwombo-testkit/build.gradle.kts`: `testRuntimeOnly(platform(libs.slf4j.api))` (constraint:
+   выравнивает транзитивный slf4j-api до 2.0.17) + `testRuntimeOnly(libs.slf4j.simple)`
+   (реальный binding; это же M-5 из ревью). Именно testRuntimeOnly — main-classpath testkit
+   и unit-тесты потребителей остаются binding-agnostic.
+2. `.github/workflows/build.yml` (job integration): шаг «Verify Docker is available on the
+   runner» (`docker version`, `docker info`, `ls -l /var/run/docker.sock`) — фиксирует
+   состояние Docker в логе; `integrationTest` теперь с `--info` — при падении диагностика
+   Testcontainers попадёт в консоль CI.
+
+**Проверка classpath ПОСЛЕ фикса** (`deps` снято повторно): все ветки
+`slf4j-api:1.7.36 -> 2.0.17`, добавлен `org.slf4j:slf4j-simple:2.0.17`. Конфликт устранён
+именно на classpath, а не маскировкой.
+
+**Локальные прогоны (Windows, Docker Desktop)**:
+- `gradlew.bat :kwombo-testkit:integrationTest --no-daemon` — BUILD SUCCESSFUL,
+  PostgresSandboxIT: tests=10, failures=0, errors=0. NOP-warning исчез; в test-results
+  появились INFO-логи Testcontainers (`Found Docker environment with local Npipe socket`,
+  `Connected to docker ...`) — binding работает.
+- `gradlew.bat build --no-daemon` — BUILD SUCCESSFUL (unit-тесты всех модулей зелёные).
+
+**Честная оговорка**: локальный успех сам по себе не доказывает фикс CI (локально Docker
+обнаруживался и раньше). Устранённая причина — отсутствие SLF4J-binding + рассинхрон версий
+slf4j на test-classpath (доказано деревом). Если отказ Docker-discovery на runner'е вызван
+чем-то ещё (среда runner'а), теперь это будет ВИДНО: шаг docker info + --info + живой логгер
+выведут точную причину в лог CI. Финальный вердикт — по результату CI на PR #1 (ниже).
