@@ -58,13 +58,15 @@ JDBC-схема, требует отдельного jdbc-модуля Testconta
 (`InsertPlanner`) нужен **детерминированный обход** (например, сортировка ключей),
 а не итерация по `tables` как есть. Зафиксировано в status.md как заметка для итераций.
 
-### 8. Инвариант непустых FK-колонок отложен в IT-2
+### 8. Инвариант непустых FK-колонок — решён в IT-2 на уровне introspector
 `ForeignKeyMeta` осознанно не валидирует вырожденные входы (контракт Домен.md не расширять):
 пустые `sourceColumns` → `isNullable` даёт vacuous true (`allMatch` на пустом stream);
 mismatch длин source/target не проверяется; дубликаты имён колонок в `TableMeta` допустимы
 (`columnByName` берёт первую). Поведение закреплено тестами `DomainModelEdgeCasesTest`.
-Инвариант (непустые списки, равенство длин) — решением архитектора в IT-2;
-introspector не должен порождать такие объекты.
+**Итог (IT-2)**: инвариант обеспечивает `JdbcSchemaIntrospector.buildForeignKey`
+(пустые/разнодлинные/null-списки → `IllegalStateException`), модель не тронута.
+Ветки «пустой список / mismatch длин» через JDBC структурно недостижимы (каждая строка
+getImportedKeys даёт пару source/target) — защитный код без прямого unit-покрытия, риск низкий.
 
 ### 9. IllegalArgumentException в columnByName — выбранный контракт
 Домен.md не задаёт тип исключения для отсутствующей колонки. Выбран
@@ -73,3 +75,53 @@ introspector не должен порождать такие объекты.
 Смежные решения контракта: `SchemaModel.get(unknownRef)` → null (точно как в Домен.md),
 но `get(null)` → NPE (следствие `Map.copyOf`, не принимает null-ключи даже на чтение);
 `columnByName(null)` → NPE (`Objects.requireNonNull`).
+
+## IT-2 (2026-12-30, introspection + SPI + PostgreSQL CHECK)
+
+Источники: `docs/tasks/ARCH-001/it2-report.md` (включая ревью-фиксы F1–F5),
+`it2-test-report.md` (повторный прогон); код `kwombo-core/.../core/{spi,introspection}/`,
+`kwombo-dialect-postgres/`. Нумерация сквозная (№1–6 — IT-0, №7–9 — IT-1).
+
+### 10. LIKE-паттерны getTables/getColumns требуют экранирования + exact post-filter
+`DatabaseMetaData.getTables/getColumns` принимают LIKE-паттерны: `_` и `%` в именах схем/таблиц
+матчатся как wildcard → тихая порча модели (колонки коллизионной таблицы `orderXitems` попадают
+в `order_items`). Фикс F1 в `JdbcSchemaIntrospector`: `searchStringEscape(md)` — escape драйвера
+через `getSearchStringEscape()` (null → `"\\"`), `escapePattern` экранирует сам escape-символ,
+`_` и `%`; плюс exact post-filter по `TABLE_SCHEM`/`TABLE_NAME` — корректность даже для драйвера
+без escape. `getPrimaryKeys`/`getImportedKeys`/`getIndexInfo` принимают точные имена — экранирование
+им не нужно. Unit-фикстура обязана честно эмулировать LIKE-семантику, иначе баг не воспроизводится.
+
+### 11. Multi-column CHECK нельзя атрибутировать — RHS только литералы
+Фикс F2: в `CheckColumnAttribution` границы BETWEEN и элементы IN/ANY — грамматика `LITERAL_ELEMENT`
+(число/строка с опциональным кастом), не `.+`. Идентификатор в RHS (`price BETWEEN min_price AND
+max_price`) → паттерн не матчится → null → WARN introspector'а со списком constraint-имён.
+Иначе multi-column CHECK молча ляжет на одну колонку и исказит генерацию (план §4.2).
+
+### 12. pgjdbc: nativeTypeName для BIGSERIAL = "bigserial", не "int8"
+Проверено живым probe PG16 + pgjdbc 42.7.5 (матрица AC-5, 44 колонки): BIGSERIAL → sqlType BIGINT,
+`nativeTypeName="bigserial"`; TEXT → VARCHAR/`text` size 2147483647; bool → BIT size 1;
+TIMESTAMP 29/6; DATE 13/0; DEFAULT рендерится как `'NEW'::character varying`.
+Это поведение драйвера, не дефект. **Генераторы IT-4 должны опираться на sqlType, не на nativeTypeName.**
+
+### 13. CHECK-префикс срезать только по границе слова
+Фикс F4: `startsWith("CHECK")` обрезал колонку `checkout`. Правильно — regex
+`^CHECK(?=[\s(])\s*` (case-insensitive): срезается только ключевое слово перед пробелом/скобкой.
+
+### 14. Атрибуция имён колонок: exact-match раньше case-fallback
+Фикс F5: `resolveColumn` сначала точное совпадение с оригинальными именами колонок,
+lower-case fallback — только при ЕДИНСТВЕННОМ case-отличном кандидате; два кандидата
+("Age" и age) → null (не угадываем). Возвращается оригинальное имя. На реальном PG
+неоднозначность структурно недостижима, но контракт закреплён unit-тестами.
+
+### 15. LITERAL_ELEMENT не покрывает скобочные/typmod-касты — расширить в IT-4
+Текущая грамматика каста: числа — `(?:::[a-zA-Z ]+)?` (без цифр/скобок в имени типа),
+строки — `::\s*[a-zA-Z ]+`. Касты вида `::numeric(10,2)` или вложенные скобочные формы
+не матчятся → простой CHECK останется неатрибутованным (безопасно, но неполно).
+Полный `SimpleCheckParser` в IT-4 должен расширить грамматику литералов/кастов.
+
+### 16. splitTopLevelAnd сломается о MySQL BETWEEN ... AND — учесть в IT-8
+`CheckColumnAttribution.splitTopLevelAnd` защищён от AND внутри BETWEEN только проверкой
+«всё выражение целиком матчит BETWEEN-паттерн». Составное выражение вида
+`x BETWEEN 1 AND 5 AND y > 0` расколется по AND из BETWEEN. На PG не воспроизводится
+(PG нормализует BETWEEN в `(x >= 1) AND (x <= 5)` — скобки), но MySQL отдаёт BETWEEN как есть —
+учесть в IT-8 (MySqlDialect/ридер) или в общем парсере IT-4.

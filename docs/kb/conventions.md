@@ -1,7 +1,8 @@
-# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1)
+# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1, IT-2)
 
 Источники: `docs/tasks/ARCH-001/task.md` (решения человека 2026-12-30), `plan.md`,
 `it1-report.md` / `it1-test-report.md` (решения контракта модели, приняты тестировщиком),
+`it2-report.md` / `it2-test-report.md` (паттерны тестирования и логирования IT-2),
 `build.gradle.kts`, `gradle/libs.versions.toml`, `.gitattributes`, `.github/workflows/build.yml`.
 
 ## Язык и код
@@ -16,6 +17,10 @@
   документировать в javadoc. Остальные поля обязательны.
 - Базовый пакет **`io.github.markellowww.kwombo`**; подпакеты `.model`, `.core.*` (spi/introspection/graph/generation/plan/export/api), `.dialect.postgres|mysql|oracle`, `.adapter.flyway|liquibase`, `.cli`, `.testkit`.
 - Логирование — SLF4J API (`slf4j-api` в core); в тестах binding `slf4j-simple` через `testRuntimeOnly` (см. lessons.md №3).
+- **WARN при деградации/fallback** (IT-2): `DialectRegistry` (не найден диалект → GenericDialect),
+  `NoOpCheckConstraintReader` (нет CHECK-ридера), `JdbcSchemaIntrospector` (неатрибутованные CHECK —
+  WARN со списком constraint-имён; неизвестный JDBC-код типа → OTHER + WARN). Без персональных данных.
+  WARN-факт в тестах проверяется по system-err XML-отчётов / перехвату System.err (slf4j-simple).
 
 ## Сборка
 - **Gradle 8.14.3** (wrapper), **Kotlin DSL**, multi-module; все версии — только в **version catalog** `gradle/libs.versions.toml`.
@@ -32,6 +37,10 @@
   - `integrationTest` — includeTags `integration` (Testcontainers, нужен Docker);
   - `oracleTest` — includeTags `oracle`, `onlyIf` `-PoracleTests` (тяжёлый образ, вручную; в CI не гоняется).
 - Интеграционные тесты — независимы: каждый накатывает DDL в собственную свежую схему (random name + search_path), без Thread.sleep и зависимости от порядка.
+- **Unit-тесты JDBC — JDK-прокси `DatabaseMetaData`/`Connection`/`ResultSet`** (IT-2,
+  `JdbcSchemaIntrospectorTest`, `DialectRegistryTest`): без mock-библиотек и без БД, новых
+  зависимостей нет. Фикстура обязана честно эмулировать семантику драйвера (LIKE-паттерны с
+  escape, KEY_SEQ, счётчики вызовов) — иначе баги экранирования не воспроизводятся (lessons.md №10).
 - Unit — на чистых SchemaModel-фикстурах testkit; ArchUnit-правила пакетов core — с IT-7.
 
 ## Git / Windows
