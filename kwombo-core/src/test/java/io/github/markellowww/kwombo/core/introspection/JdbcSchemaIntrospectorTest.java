@@ -596,6 +596,59 @@ class JdbcSchemaIntrospectorTest {
                         .map(ColumnMeta::name).toList());
     }
 
+    /** '%' in a table name is a LIKE any-sequence wildcard — must be escaped (review F1). */
+    @Test
+    void percentInTableNameDoesNotMixColumnsOfCollidingTable() throws Exception {
+        Db db = new Db();
+        db.table("rate%limit")
+                .column("own_col", JDBCType.INTEGER);
+        db.table("rateXlimit")
+                .column("foreign_col", JDBCType.VARCHAR);
+        SchemaModel model = introspect(db);
+        assertEquals(List.of("own_col"),
+                model.get(new TableRef(SCHEMA, "rate%limit")).columns().stream()
+                        .map(ColumnMeta::name).toList(),
+                "unescaped '%' would pull rateXlimit columns into rate%limit");
+        assertEquals(List.of("foreign_col"),
+                model.get(new TableRef(SCHEMA, "rateXlimit")).columns().stream()
+                        .map(ColumnMeta::name).toList());
+    }
+
+    /** '%' in a schema name is a LIKE wildcard for getTables/getColumns too (review F1). */
+    @Test
+    void percentInSchemaNameDoesNotMixTablesOfCollidingSchema() throws Exception {
+        Db db = new Db();
+        db.table("app%schema", "orders").column("id", JDBCType.INTEGER);
+        db.table("appXschema", "orders").column("foreign_col", JDBCType.VARCHAR);
+        SchemaModel model = new JdbcSchemaIntrospector(new DialectRegistry(List.of()))
+                .introspect(connection(db), "app%schema");
+        assertEquals(List.of(new TableRef("app%schema", "orders")),
+                new ArrayList<>(model.tables().keySet()),
+                "unescaped schema '%' would pull in appXschema tables");
+        assertEquals(List.of("id"),
+                model.get(new TableRef("app%schema", "orders")).columns().stream()
+                        .map(ColumnMeta::name).toList());
+    }
+
+    /**
+     * The escape char itself inside a name must be escaped first (review F1):
+     * unescaped pattern {@code a\b} would treat {@code \b} as escaped 'b' and match "ab".
+     */
+    @Test
+    void escapeCharInTableNameDoesNotMixColumnsOfCollidingTable() throws Exception {
+        Db db = new Db();
+        db.table("a\\b").column("own_col", JDBCType.INTEGER);
+        db.table("ab").column("foreign_col", JDBCType.VARCHAR);
+        SchemaModel model = introspect(db);
+        assertEquals(List.of("own_col"),
+                model.get(new TableRef(SCHEMA, "a\\b")).columns().stream()
+                        .map(ColumnMeta::name).toList(),
+                "the escape char in the name must match literally, not escape the next pattern char");
+        assertEquals(List.of("foreign_col"),
+                model.get(new TableRef(SCHEMA, "ab")).columns().stream()
+                        .map(ColumnMeta::name).toList());
+    }
+
     // ------------------------------------------------------------------
     // Review F3: columns read ONCE — CHECK attribution reuses the same rows
     // ------------------------------------------------------------------
@@ -640,5 +693,22 @@ class JdbcSchemaIntrospectorTest {
                 .introspect(connection(db), SCHEMA);
         assertEquals(1, db.getColumnsCalls, "getColumns must be called ONCE per table (review F3)");
         assertEquals(List.of(check), model.get(new TableRef(SCHEMA, "t")).columnByName("age").checks());
+    }
+
+    /** F3 across several tables: exactly one getColumns call PER table, checks still attributed. */
+    @Test
+    void columnsAreReadOncePerTableAcrossMultipleTables() throws Exception {
+        Db db = new Db();
+        db.table("t").column("age", JDBCType.INTEGER).column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("u").column("id", JDBCType.INTEGER).column("note", JDBCType.VARCHAR).pk(1, "id");
+        db.table("w").column("id", JDBCType.INTEGER).pk(1, "id");
+        CheckConstraint check = new CheckConstraint("chk_t_age", "(age >= 18)");
+        SchemaModel model = new JdbcSchemaIntrospector(
+                new DialectRegistry(List.of(fixtureCheckDialect(check))))
+                .introspect(connection(db), SCHEMA);
+        assertEquals(3, db.getColumnsCalls,
+                "3 tables -> exactly 3 getColumns calls, no second read for CHECK attribution (review F3)");
+        assertEquals(List.of(check), model.get(new TableRef(SCHEMA, "t")).columnByName("age").checks());
+        assertTrue(model.get(new TableRef(SCHEMA, "u")).columnByName("note").checks().isEmpty());
     }
 }

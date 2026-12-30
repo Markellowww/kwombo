@@ -115,6 +115,24 @@ class CheckColumnAttributionTest {
                 "status = ANY (ARRAY['NEW', 'DONE'])", COLUMNS));
     }
 
+    /** Negative/decimal literals are part of the LITERAL_ELEMENT grammar (F2) — keep them working. */
+    @Test
+    void negativeAndDecimalLiteralsAreAccepted() {
+        assertEquals("score", CheckColumnAttribution.attribute("score >= -10", COLUMNS));
+        assertEquals("score", CheckColumnAttribution.attribute("score BETWEEN -100 AND 100", COLUMNS));
+        assertEquals("price", CheckColumnAttribution.attribute("price > 0.5", COLUMNS));
+        assertEquals("price", CheckColumnAttribution.attribute("price BETWEEN -0.5 AND 99.99", COLUMNS));
+        assertEquals("price", CheckColumnAttribution.attribute(
+                "CHECK ((price >= (-0.5)::numeric))", COLUMNS));
+    }
+
+    /** Empty string literal is still a literal — attributed (F2 grammar boundary). */
+    @Test
+    void emptyStringLiteralIsAccepted() {
+        assertEquals("status", CheckColumnAttribution.attribute("status <> ''", COLUMNS));
+        assertEquals("status", CheckColumnAttribution.attribute("status IN ('', 'NEW')", COLUMNS));
+    }
+
     // ------------------------------------------------------------------
     // Review F4: CHECK prefix requires a word boundary — column "checkout" survives
     // ------------------------------------------------------------------

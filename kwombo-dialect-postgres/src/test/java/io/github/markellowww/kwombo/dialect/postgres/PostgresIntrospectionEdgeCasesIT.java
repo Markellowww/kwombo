@@ -311,6 +311,82 @@ class PostgresIntrospectionEdgeCasesIT {
     }
 
     // ------------------------------------------------------------------
+    // Review F1 on live PG: '%' and the escape char in names are LIKE metachars too
+    // ------------------------------------------------------------------
+
+    @Test
+    void percentAndEscapeCharTableNamesDoNotMixColumnsOnRealPostgres() throws Exception {
+        try (Connection connection = connectToFreshSchema()) {
+            // quoted: names keep the literal '%' / '\' characters
+            execute(connection, "CREATE TABLE \"rate%limit\" (own_col INTEGER NOT NULL)");
+            execute(connection, "CREATE TABLE \"rateXlimit\" (foreign_col VARCHAR(10))");
+            execute(connection, "CREATE TABLE \"a\\b\" (bs_col INTEGER NOT NULL)");
+            execute(connection, "CREATE TABLE ab (plain_col VARCHAR(10))");
+            SchemaModel model = introspect(connection);
+            String schema = connection.getSchema();
+            assertEquals(List.of("own_col"),
+                    model.get(new TableRef(schema, "rate%limit")).columns().stream()
+                            .map(ColumnMeta::name).toList(),
+                    "'%' in the table name must match literally, not as a LIKE wildcard");
+            assertEquals(List.of("foreign_col"),
+                    model.get(new TableRef(schema, "rateXlimit")).columns().stream()
+                            .map(ColumnMeta::name).toList());
+            assertEquals(List.of("bs_col"),
+                    model.get(new TableRef(schema, "a\\b")).columns().stream()
+                            .map(ColumnMeta::name).toList(),
+                    "the LIKE escape char inside the name must be escaped itself");
+            assertEquals(List.of("plain_col"),
+                    model.get(new TableRef(schema, "ab")).columns().stream()
+                            .map(ColumnMeta::name).toList());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Review F4 on live PG: column "checkout" — CHECK prefix stripped only at word boundary
+    // ------------------------------------------------------------------
+
+    @Test
+    void checkoutColumnCheckIsAttributedOnRealPostgres() throws Exception {
+        try (Connection connection = connectToFreshSchema()) {
+            execute(connection, "CREATE TABLE payments ("
+                    + "id BIGSERIAL PRIMARY KEY, "
+                    + "checkout INTEGER NOT NULL, "
+                    + "CONSTRAINT chk_payments_checkout CHECK (checkout >= 0))");
+            SchemaModel model = introspect(connection);
+            TableMeta meta = model.get(new TableRef(connection.getSchema(), "payments"));
+            List<CheckConstraint> checks = meta.columnByName("checkout").checks();
+            assertEquals(1, checks.size(),
+                    "CHECK (checkout >= 0) must land on checkout, not be mangled by prefix stripping");
+            assertEquals("chk_payments_checkout", checks.get(0).name());
+            assertTrue(meta.columnByName("id").checks().isEmpty());
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Review F5 on live PG: "Age" and age coexist — each CHECK lands on its EXACT column
+    // ------------------------------------------------------------------
+
+    @Test
+    void caseDistinctColumnsEachGetTheirOwnExactCheckOnRealPostgres() throws Exception {
+        try (Connection connection = connectToFreshSchema()) {
+            execute(connection, "CREATE TABLE people ("
+                    + "id BIGSERIAL PRIMARY KEY, "
+                    + "\"Age\" INTEGER NOT NULL, "
+                    + "age INTEGER NOT NULL, "
+                    + "CONSTRAINT chk_people_upper_age CHECK (\"Age\" >= 21), "
+                    + "CONSTRAINT chk_people_lower_age CHECK (age >= 18))");
+            SchemaModel model = introspect(connection);
+            TableMeta meta = model.get(new TableRef(connection.getSchema(), "people"));
+            List<CheckConstraint> upper = meta.columnByName("Age").checks();
+            assertEquals(1, upper.size(), "exact match: \"Age\" check must land on Age: " + upper);
+            assertEquals("chk_people_upper_age", upper.get(0).name());
+            List<CheckConstraint> lower = meta.columnByName("age").checks();
+            assertEquals(1, lower.size(), "exact match: age check must land on age: " + lower);
+            assertEquals("chk_people_lower_age", lower.get(0).name());
+        }
+    }
+
+    // ------------------------------------------------------------------
     // AC-6 mirror content on the sandbox-like shared target + concurrency
     // ------------------------------------------------------------------
 
