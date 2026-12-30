@@ -26,3 +26,18 @@ deps*.txt
 it-local.txt
 build-local.txt
 ci-artifacts/
+
+# Scratch files from CI diagnosis (developer-local)
+/*.jar
+/*.pom
+/*.b64
+tc-metadata.xml
+dj-metadata.xml
+dj3*.txt
+tc-*strategy.txt
+tc-shaded-cfg.txt
+toml-main.txt
+it-local2.txt
+build-local2.txt
+/com/
+/org/

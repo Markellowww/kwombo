@@ -2,7 +2,9 @@
 [versions]
 junit = "5.12.2"
 datafaker = "2.4.4"
-testcontainers = "1.21.3"
+# 1.21.4: fixes Docker API fallback 1.32 -> 1.44 (Docker Engine >= 29 rejects API < 1.40;
+# GitHub ubuntu-latest runners ship Engine 29.x). See it0-report.md "Фикс CI (цикл 2/3)".
+testcontainers = "1.21.4"
 picocli = "4.7.7"
 flyway = "11.7.2"
 liquibase = "4.31.1"

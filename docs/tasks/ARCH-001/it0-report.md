@@ -148,3 +148,44 @@ initializationError — IllegalStateException: Could not find a valid Docker env
 slf4j на test-classpath (доказано деревом). Если отказ Docker-discovery на runner'е вызван
 чем-то ещё (среда runner'а), теперь это будет ВИДНО: шаг docker info + --info + живой логгер
 выведут точную причину в лог CI. Финальный вердикт — по результату CI на PR #1 (ниже).
+
+### Настоящая корневая причина (вскрыта живым логгером, run 52752685274)
+
+После фикса логгера повторный прогон CI упал, но теперь с полной диагностикой:
+
+```
+UnixSocketClientProviderStrategy: failed with exception BadRequestException
+(Status 400: {"message":"client version 1.32 is too old. Minimum supported API
+version is 1.40, please upgrade your client to a newer version"})
+```
+
+Шаг «Verify Docker» в том же run: **Docker Engine 29.4.2, API version 1.54
+(minimum version 1.40)** на runner'е ubuntu-26.04 (image 20261214.36).
+
+Механизм (проверено по байткоду, не по догадкам):
+- В `testcontainers-1.21.3.jar`, `DockerClientProviderStrategy.getClientForConfig`:
+  если api.version не задана явно (`UNKNOWN_VERSION`), клиенту принудительно ставится
+  `RemoteApiVersion.VERSION_1_32` (javap: `getstatic ... VERSION_1_32; invokevirtual
+  ... withApiVersion`). Запрос идёт на `/v1.32/_ping`.
+- Docker Engine >= 29 отбрасывает поддержку API < 1.40 → HTTP 400 → стратегия
+  unix-socket помечается невалидной; остальных рабочих стратегий на Linux-runner'е нет
+  → «Could not find a valid Docker environment» за 0.004s (первый же ping).
+- Локально Windows/Docker Desktop принял API 1.32 (min там ниже) — потому локально
+  было зелёно и причина не воспроизводилась.
+- В `testcontainers-1.21.4.jar` тот же метод исправлен: default `VERSION_1_44`
+  («Pinging Docker API version 1.44») + fallback на 1.32 только при исключении
+  («Fallback to Docker API version 1.32»). 1.44 >= 1.40 — проходит на Engine 29.
+
+**Фикс**: `gradle/libs.versions.toml`: `testcontainers = "1.21.3" -> "1.21.4"`
+(patch-релиз, тот же docker-java 3.4.2, API совместим; обновление минимально и
+необходимо — без него Engine 29 на CI несовместим с клиентом). Constraint slf4j +
+slf4j-simple из первого коммита остаются (M-5).
+
+Альтернатива без обновления (systemProperty `api.version=1.44` в integrationTest)
+отклонена: хардкодит версию API в билде и сломается на будущих Engine; патч-апдейт
+Testcontainers — штатное решение.
+
+**Локальные прогоны после апдейта до 1.21.4**:
+- `gradlew.bat :kwombo-testkit:integrationTest --no-daemon` — BUILD SUCCESSFUL,
+  PostgresSandboxIT tests=10, failures=0, errors=0; в логах «Testcontainers version: 1.21.4».
+- `gradlew.bat build --no-daemon` — BUILD SUCCESSFUL (все unit-тесты зелёные).
