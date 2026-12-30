@@ -1,0 +1,442 @@
+package io.github.markellowww.kwombo.core.introspection;
+
+import io.github.markellowww.kwombo.core.spi.DialectRegistry;
+import io.github.markellowww.kwombo.model.ColumnMeta;
+import io.github.markellowww.kwombo.model.ForeignKeyMeta;
+import io.github.markellowww.kwombo.model.SchemaModel;
+import io.github.markellowww.kwombo.model.TableMeta;
+import io.github.markellowww.kwombo.model.TableRef;
+import io.github.markellowww.kwombo.model.UniqueConstraintMeta;
+import org.junit.jupiter.api.Test;
+
+import java.lang.reflect.Proxy;
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.JDBCType;
+import java.sql.ResultSet;
+import java.sql.SQLException;
+import java.util.ArrayList;
+import java.util.LinkedHashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+/**
+ * Unit tests of JdbcSchemaIntrospector on an in-memory JDBC metadata fixture
+ * (JDK dynamic proxies, same approach as DialectRegistryTest — no mocking library,
+ * no database). Covers behavior the PostgreSQL integration tests cannot reach:
+ * FK invariant violations (empty/mismatched column lists), null FK_NAME grouping
+ * (plan R8), unknown JDBC type fallback, PK/KEY_SEQ ordering with scrambled driver
+ * rows, VIEW exclusion, null-schema resolution and null guards.
+ */
+class JdbcSchemaIntrospectorTest {
+
+    private static final String SCHEMA = "s";
+
+    // ------------------------------------------------------------------
+    // In-memory DatabaseMetaData fixture
+    // ------------------------------------------------------------------
+
+    /** Mutable fixture: tables and their metadata rows as the JDBC driver would return them. */
+    private static final class Db {
+        String productName = "FixtureDB";
+        String defaultSchema = SCHEMA;
+        final Map<String, Table> tables = new LinkedHashMap<>();
+
+        Table table(String name) {
+            Table t = new Table(name);
+            tables.put(name, t);
+            return t;
+        }
+    }
+
+    private static final class Table {
+        final String name;
+        String type = "TABLE";
+        final List<Map<String, Object>> columns = new ArrayList<>();
+        final List<Map<String, Object>> pkRows = new ArrayList<>();
+        final List<Map<String, Object>> fkRows = new ArrayList<>();
+        final List<Map<String, Object>> indexRows = new ArrayList<>();
+
+        Table(String name) {
+            this.name = name;
+        }
+
+        Table column(String name, int dataType, String typeName, int size, int scale,
+                     boolean nullable, boolean autoIncrement, String defaultValue) {
+            columns.add(row(
+                    "COLUMN_NAME", name, "DATA_TYPE", dataType, "TYPE_NAME", typeName,
+                    "COLUMN_SIZE", size, "DECIMAL_DIGITS", scale,
+                    "NULLABLE", nullable ? DatabaseMetaData.columnNullable : DatabaseMetaData.columnNoNulls,
+                    "IS_AUTOINCREMENT", autoIncrement ? "YES" : "NO",
+                    "COLUMN_DEF", defaultValue));
+            return this;
+        }
+
+        Table column(String name, JDBCType type) {
+            return column(name, type.getVendorTypeNumber(), type.getName().toLowerCase(), 10, 0, true, false, null);
+        }
+
+        Table pk(int keySeq, String column) {
+            pkRows.add(row("KEY_SEQ", keySeq, "COLUMN_NAME", column));
+            return this;
+        }
+
+        /** One getImportedKeys row; fkName may be null (driver without FK names, plan R8). */
+        Table fk(String fkName, int keySeq, String sourceColumn, String targetSchema,
+                 String targetTable, String targetColumn) {
+            fkRows.add(row(
+                    "FK_NAME", fkName, "KEY_SEQ", keySeq,
+                    "FKCOLUMN_NAME", sourceColumn, "PKCOLUMN_NAME", targetColumn,
+                    "PKTABLE_SCHEM", targetSchema, "PKTABLE_NAME", targetTable));
+            return this;
+        }
+
+        Table fk(String fkName, int keySeq, String sourceColumn, String targetTable, String targetColumn) {
+            return fk(fkName, keySeq, sourceColumn, SCHEMA, targetTable, targetColumn);
+        }
+
+        Table uniqueIndex(String indexName, int ordinal, String column) {
+            indexRows.add(row("TYPE", DatabaseMetaData.tableIndexOther, "INDEX_NAME", indexName,
+                    "ORDINAL_POSITION", ordinal, "COLUMN_NAME", column));
+            return this;
+        }
+
+        Table statisticRow() {
+            indexRows.add(row("TYPE", DatabaseMetaData.tableIndexStatistic, "INDEX_NAME", null,
+                    "ORDINAL_POSITION", 0, "COLUMN_NAME", null));
+            return this;
+        }
+    }
+
+    private static Map<String, Object> row(Object... keyValuePairs) {
+        Map<String, Object> map = new LinkedHashMap<>();
+        for (int i = 0; i < keyValuePairs.length; i += 2) {
+            map.put((String) keyValuePairs[i], keyValuePairs[i + 1]);
+        }
+        return map;
+    }
+
+    private static ResultSet resultSet(List<Map<String, Object>> rows) {
+        return (ResultSet) Proxy.newProxyInstance(
+                JdbcSchemaIntrospectorTest.class.getClassLoader(),
+                new Class<?>[]{ResultSet.class},
+                new java.lang.reflect.InvocationHandler() {
+                    int index = -1;
+
+                    @Override
+                    public Object invoke(Object proxy, java.lang.reflect.Method method, Object[] args) {
+                        return switch (method.getName()) {
+                            case "next" -> ++index < rows.size();
+                            case "getString" -> rows.get(index).get((String) args[0]);
+                            case "getInt" -> {
+                                Object value = rows.get(index).get((String) args[0]);
+                                yield value == null ? 0 : ((Number) value).intValue();
+                            }
+                            case "getShort" -> {
+                                Object value = rows.get(index).get((String) args[0]);
+                                yield value == null ? (short) 0 : ((Number) value).shortValue();
+                            }
+                            case "close" -> null;
+                            case "toString" -> "ResultSet[" + rows.size() + " rows]";
+                            default -> throw new UnsupportedOperationException(method.getName());
+                        };
+                    }
+                });
+    }
+
+    private static Connection connection(Db db) {
+        DatabaseMetaData metadata = (DatabaseMetaData) Proxy.newProxyInstance(
+                JdbcSchemaIntrospectorTest.class.getClassLoader(),
+                new Class<?>[]{DatabaseMetaData.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getDatabaseProductName" -> db.productName;
+                    case "getTables" -> {
+                        String[] types = (String[]) args[3];
+                        List<Map<String, Object>> rows = db.tables.values().stream()
+                                .filter(t -> List.of(types).contains(t.type))
+                                .map(t -> row("TABLE_NAME", t.name, "TABLE_TYPE", t.type))
+                                .collect(Collectors.toList());
+                        yield resultSet(rows);
+                    }
+                    case "getColumns" -> resultSet(db.tables.get((String) args[2]).columns);
+                    case "getPrimaryKeys" -> resultSet(db.tables.get((String) args[2]).pkRows);
+                    case "getImportedKeys" -> resultSet(db.tables.get((String) args[2]).fkRows);
+                    case "getIndexInfo" -> resultSet(db.tables.get((String) args[2]).indexRows);
+                    case "toString" -> "DatabaseMetaData[" + db.productName + "]";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+        return (Connection) Proxy.newProxyInstance(
+                JdbcSchemaIntrospectorTest.class.getClassLoader(),
+                new Class<?>[]{Connection.class},
+                (proxy, method, args) -> switch (method.getName()) {
+                    case "getMetaData" -> metadata;
+                    case "getSchema" -> db.defaultSchema;
+                    case "toString" -> "Connection[" + db.productName + "]";
+                    default -> throw new UnsupportedOperationException(method.getName());
+                });
+    }
+
+    private static SchemaModel introspect(Db db) throws SQLException {
+        return new JdbcSchemaIntrospector(new DialectRegistry(List.of()))
+                .introspect(connection(db), SCHEMA);
+    }
+
+    private static Db minimalDb() {
+        Db db = new Db();
+        db.table("t").column("id", JDBCType.INTEGER).pk(1, "id");
+        return db;
+    }
+
+    // ------------------------------------------------------------------
+    // FK invariant (IT-1 review lesson №8): rejected by the introspector, not the model
+    // ------------------------------------------------------------------
+
+    @Test
+    void fkWithNullSourceColumnIsRejected() {
+        Db db = minimalDb();
+        db.tables.get("t").fk("fk_bad", 1, null, "parent", "id");
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> introspect(db));
+        assertTrue(ex.getMessage().contains("fk_bad"), ex.getMessage());
+    }
+
+    @Test
+    void fkWithNullTargetColumnIsRejected() {
+        Db db = minimalDb();
+        db.tables.get("t").fk("fk_bad", 1, "parent_id", "parent", null);
+        IllegalStateException ex = assertThrows(IllegalStateException.class, () -> introspect(db));
+        assertTrue(ex.getMessage().contains("fk_bad"), ex.getMessage());
+    }
+
+    @Test
+    void unnamedFkGetsStableSyntheticName() throws Exception {
+        Db db = new Db();
+        db.table("parent").column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("child").column("id", JDBCType.INTEGER).column("parent_id", JDBCType.INTEGER)
+                .pk(1, "id")
+                .fk(null, 1, "parent_id", "parent", "id");
+        SchemaModel model = introspect(db);
+        ForeignKeyMeta fk = model.get(new TableRef(SCHEMA, "child")).outgoingFks().get(0);
+        assertEquals("fk_child_parent_parent_id", fk.constraintName(), "plan R8 synthetic name");
+        assertEquals(List.of("parent_id"), fk.sourceColumns());
+        assertEquals(List.of("id"), fk.targetColumns());
+        assertTrue(model.get(new TableRef(SCHEMA, "parent")).incomingFks().contains(fk));
+    }
+
+    @Test
+    void twoUnnamedFksToDifferentTargetsStaySeparate() throws Exception {
+        Db db = new Db();
+        db.table("p1").column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("p2").column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("child").column("id", JDBCType.INTEGER)
+                .column("p1_id", JDBCType.INTEGER).column("p2_id", JDBCType.INTEGER)
+                .pk(1, "id")
+                .fk(null, 1, "p1_id", "p1", "id")
+                .fk(null, 1, "p2_id", "p2", "id");
+        TableMeta child = introspect(db).get(new TableRef(SCHEMA, "child"));
+        assertEquals(2, child.outgoingFks().size());
+        assertEquals(List.of("fk_child_p1_p1_id", "fk_child_p2_p2_id"),
+                child.outgoingFks().stream().map(ForeignKeyMeta::constraintName).toList());
+    }
+
+    @Test
+    void nullTargetSchemaFallsBackToSourceSchema() throws Exception {
+        Db db = new Db();
+        db.table("parent").column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("child").column("id", JDBCType.INTEGER).column("parent_id", JDBCType.INTEGER)
+                .pk(1, "id")
+                .fk("fk_child_parent", 1, "parent_id", null, "parent", "id");
+        ForeignKeyMeta fk = introspect(db).get(new TableRef(SCHEMA, "child")).outgoingFks().get(0);
+        assertEquals(new TableRef(SCHEMA, "parent"), fk.targetTable());
+    }
+
+    // ------------------------------------------------------------------
+    // Ordering and grouping independent of driver row order
+    // ------------------------------------------------------------------
+
+    @Test
+    void compositeFkOrderedByKeySeqEvenWhenDriverRowsAreScrambled() throws Exception {
+        Db db = new Db();
+        db.table("parent").column("a", JDBCType.INTEGER).column("b", JDBCType.INTEGER)
+                .pk(1, "a").pk(2, "b");
+        db.table("child").column("x", JDBCType.INTEGER).column("y", JDBCType.INTEGER)
+                .fk("fk_composite", 2, "y", "parent", "b")
+                .fk("fk_composite", 1, "x", "parent", "a");
+        TableMeta child = introspect(db).get(new TableRef(SCHEMA, "child"));
+        assertEquals(1, child.outgoingFks().size(), "composite FK is ONE meta");
+        ForeignKeyMeta fk = child.outgoingFks().get(0);
+        assertEquals(List.of("x", "y"), fk.sourceColumns());
+        assertEquals(List.of("a", "b"), fk.targetColumns());
+    }
+
+    @Test
+    void primaryKeyOrderedByKeySeq() throws Exception {
+        Db db = new Db();
+        db.table("t").column("a", JDBCType.INTEGER).column("b", JDBCType.INTEGER)
+                .pk(2, "b").pk(1, "a");
+        assertEquals(List.of("a", "b"),
+                introspect(db).get(new TableRef(SCHEMA, "t")).primaryKeyColumns());
+    }
+
+    // ------------------------------------------------------------------
+    // Tables / columns edge cases
+    // ------------------------------------------------------------------
+
+    @Test
+    void viewsAreNotIntrospected() throws Exception {
+        Db db = minimalDb();
+        Table view = db.table("v_report").column("id", JDBCType.INTEGER);
+        view.type = "VIEW";
+        SchemaModel model = introspect(db);
+        assertEquals(List.of("t"),
+                model.tables().keySet().stream().map(TableRef::name).toList());
+    }
+
+    @Test
+    void tableWithoutPrimaryKeyHasEmptyPkList() throws Exception {
+        Db db = new Db();
+        db.table("no_pk").column("value", JDBCType.VARCHAR);
+        TableMeta meta = introspect(db).get(new TableRef(SCHEMA, "no_pk"));
+        assertTrue(meta.primaryKeyColumns().isEmpty());
+        assertTrue(meta.outgoingFks().isEmpty());
+        assertTrue(meta.incomingFks().isEmpty());
+    }
+
+    @Test
+    void unknownJdbcTypeCodeFallsBackToOther() throws Exception {
+        Db db = new Db();
+        db.table("t").column("weird", 99999, "geometry", 0, 0, true, false, null).pk(1, "weird");
+        ColumnMeta column = introspect(db).get(new TableRef(SCHEMA, "t")).columnByName("weird");
+        assertEquals(JDBCType.OTHER, column.sqlType());
+        assertEquals("geometry", column.nativeTypeName());
+    }
+
+    @Test
+    void nullableAndAutoIncrementFlagsFollowDriverValues() throws Exception {
+        Db db = new Db();
+        db.table("t")
+                .column("id", JDBCType.BIGINT.getVendorTypeNumber(), "int8", 19, 0, false, true, "nextval('seq')")
+                .column("note", JDBCType.VARCHAR.getVendorTypeNumber(), "varchar", 50, 0, true, false, null)
+                .pk(1, "id");
+        TableMeta meta = introspect(db).get(new TableRef(SCHEMA, "t"));
+        ColumnMeta id = meta.columnByName("id");
+        assertTrue(id.autoIncrement());
+        assertFalse(id.nullable());
+        assertEquals("nextval('seq')", id.defaultValueExpr());
+        ColumnMeta note = meta.columnByName("note");
+        assertFalse(note.autoIncrement());
+        assertTrue(note.nullable());
+        assertNull(note.defaultValueExpr());
+        assertTrue(note.checks().isEmpty(), "NoOp dialect must yield no CHECKs");
+    }
+
+    @Test
+    void columnsSortedByNameRegardlessOfDriverOrder() throws Exception {
+        Db db = new Db();
+        db.table("t").column("zeta", JDBCType.INTEGER).column("alpha", JDBCType.INTEGER)
+                .column("mid", JDBCType.INTEGER);
+        assertEquals(List.of("alpha", "mid", "zeta"),
+                introspect(db).get(new TableRef(SCHEMA, "t")).columns().stream()
+                        .map(ColumnMeta::name).toList());
+    }
+
+    // ------------------------------------------------------------------
+    // Unique constraints (plan R8)
+    // ------------------------------------------------------------------
+
+    @Test
+    void pkIndexExcludedCompositeUniqueKeptStatisticsSkipped() throws Exception {
+        Db db = new Db();
+        db.table("t").column("id", JDBCType.INTEGER).column("a", JDBCType.INTEGER)
+                .column("b", JDBCType.INTEGER)
+                .pk(1, "id")
+                .uniqueIndex("t_pkey", 1, "id")
+                .uniqueIndex("uq_a_b", 2, "b")
+                .uniqueIndex("uq_a_b", 1, "a")
+                .statisticRow();
+        TableMeta meta = introspect(db).get(new TableRef(SCHEMA, "t"));
+        assertEquals(1, meta.uniqueConstraints().size(), "PK index and statistic rows excluded");
+        UniqueConstraintMeta unique = meta.uniqueConstraints().get(0);
+        assertEquals("uq_a_b", unique.name());
+        assertEquals(List.of("a", "b"), unique.columns(), "ordinal order");
+    }
+
+    @Test
+    void uniqueIndexOnSameColumnsAsCompositePkIsExcluded() throws Exception {
+        Db db = new Db();
+        db.table("t").column("a", JDBCType.INTEGER).column("b", JDBCType.INTEGER)
+                .pk(1, "a").pk(2, "b")
+                .uniqueIndex("t_pkey", 1, "a").uniqueIndex("t_pkey", 2, "b")
+                .uniqueIndex("uq_single_a", 1, "a");
+        TableMeta meta = introspect(db).get(new TableRef(SCHEMA, "t"));
+        assertEquals(List.of("uq_single_a"),
+                meta.uniqueConstraints().stream().map(UniqueConstraintMeta::name).toList(),
+                "only the full PK column set is excluded, a subset stays");
+    }
+
+    // ------------------------------------------------------------------
+    // Schema resolution / null guards / concurrency
+    // ------------------------------------------------------------------
+
+    @Test
+    void nullSchemaNameUsesConnectionSchema() throws Exception {
+        Db db = minimalDb();
+        SchemaModel model = new JdbcSchemaIntrospector(new DialectRegistry(List.of()))
+                .introspect(connection(db), null);
+        assertEquals(List.of(new TableRef(SCHEMA, "t")), new ArrayList<>(model.tables().keySet()));
+    }
+
+    @Test
+    void unresolvableSchemaFailsWithClearMessage() {
+        Db db = minimalDb();
+        db.defaultSchema = null;
+        NullPointerException ex = assertThrows(NullPointerException.class,
+                () -> new JdbcSchemaIntrospector(new DialectRegistry(List.of()))
+                        .introspect(connection(db), null));
+        assertTrue(ex.getMessage().contains("schema"), ex.getMessage());
+    }
+
+    @Test
+    void nullArgumentsRejected() {
+        JdbcSchemaIntrospector introspector = new JdbcSchemaIntrospector(new DialectRegistry(List.of()));
+        assertThrows(NullPointerException.class, () -> introspector.introspect(null, SCHEMA));
+        assertThrows(NullPointerException.class, () -> new JdbcSchemaIntrospector(null));
+    }
+
+    @Test
+    void concurrentIntrospectionsProduceIdenticalModels() throws Exception {
+        Db db = new Db();
+        db.table("parent").column("id", JDBCType.INTEGER).pk(1, "id");
+        db.table("child").column("id", JDBCType.INTEGER).column("parent_id", JDBCType.INTEGER)
+                .pk(1, "id").fk("fk_child_parent", 1, "parent_id", "parent", "id");
+        JdbcSchemaIntrospector introspector = new JdbcSchemaIntrospector(new DialectRegistry(List.of()));
+        Connection connection = connection(db);
+        int tasks = 4;
+        ExecutorService pool = Executors.newFixedThreadPool(tasks);
+        try {
+            List<Callable<SchemaModel>> jobs = new ArrayList<>();
+            for (int i = 0; i < tasks; i++) {
+                jobs.add(() -> introspector.introspect(connection, SCHEMA));
+            }
+            List<Future<SchemaModel>> futures = pool.invokeAll(jobs, 30, TimeUnit.SECONDS);
+            SchemaModel expected = introspector.introspect(connection, SCHEMA);
+            for (Future<SchemaModel> future : futures) {
+                assertFalse(future.isCancelled(), "introspection timed out");
+                assertEquals(expected, future.get(), "record equality: identical concurrent results");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+}

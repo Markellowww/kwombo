@@ -219,6 +219,124 @@ class PostgresIntrospectionIT {
         }
     }
 
+    /**
+     * Tester addition (AC-5 "assert per EVERY column"): exhaustive matrix of all
+     * 44 sandbox columns — type/size/scale/nullable/autoIncrement/default for each,
+     * so no column can silently change without a failing assert. Expected values
+     * verified against a live PostgreSQL 16 + pgjdbc 42.7.5 metadata probe
+     * (BIGSERIAL -> nativeTypeName "bigserial", TEXT -> VARCHAR/"text" size MAX_INT,
+     * bool -> BIT size 1, TIMESTAMP size 29 scale 6, DATE size 13).
+     */
+    @Test
+    void ac5EveryColumnMatchesFullExpectedMatrix() throws Exception {
+        try (Connection connection = connectWithSandbox()) {
+            SchemaModel model = introspect(connection);
+
+            // name | sqlType | nativeTypeName | size | scale | nullable | autoIncrement
+            Map<String, List<String[]>> expected = Map.ofEntries(
+                    Map.entry("categories", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"description", "VARCHAR", "text", "2147483647", "0", "true", "false"},
+                            new String[]{"created_at", "TIMESTAMP", "timestamp", "29", "6", "false", "false"})),
+                    Map.entry("products", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"category_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"name", "VARCHAR", "varchar", "200", "0", "false", "false"},
+                            new String[]{"price", "NUMERIC", "numeric", "10", "2", "false", "false"},
+                            new String[]{"active", "BIT", "bool", "1", "0", "false", "false"})),
+                    Map.entry("customers", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"email", "VARCHAR", "varchar", "255", "0", "false", "false"},
+                            new String[]{"first_name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"last_name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"age", "INTEGER", "int4", "10", "0", "false", "false"})),
+                    Map.entry("orders", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"customer_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"product_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"status", "VARCHAR", "varchar", "10", "0", "false", "false"},
+                            new String[]{"created_at", "TIMESTAMP", "timestamp", "29", "6", "false", "false"})),
+                    Map.entry("order_items", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"order_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"product_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"quantity", "INTEGER", "int4", "10", "0", "false", "false"})),
+                    Map.entry("employees", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"full_name", "VARCHAR", "varchar", "200", "0", "false", "false"},
+                            new String[]{"manager_id", "BIGINT", "int8", "19", "0", "true", "false"})),
+                    Map.entry("cycle_a_nullable", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"b_id", "BIGINT", "int8", "19", "0", "true", "false"})),
+                    Map.entry("cycle_b_nullable", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"a_id", "BIGINT", "int8", "19", "0", "true", "false"})),
+                    Map.entry("cycle_a_required", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"b_id", "BIGINT", "int8", "19", "0", "false", "false"})),
+                    Map.entry("cycle_b_required", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"name", "VARCHAR", "varchar", "100", "0", "false", "false"},
+                            new String[]{"a_id", "BIGINT", "int8", "19", "0", "false", "false"})),
+                    Map.entry("profiles", List.of(
+                            new String[]{"id", "BIGINT", "bigserial", "19", "0", "false", "true"},
+                            new String[]{"user_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"tenant_id", "BIGINT", "int8", "19", "0", "false", "false"},
+                            new String[]{"nickname", "VARCHAR", "varchar", "50", "0", "false", "false"},
+                            new String[]{"score", "INTEGER", "int4", "10", "0", "false", "false"},
+                            new String[]{"birth_date", "DATE", "date", "13", "0", "true", "false"})));
+
+            // defaults: "table.column" -> exact expression; absent entry = must be null;
+            // auto-increment ids checked separately via nextval( prefix
+            Map<String, String> defaults = Map.ofEntries(
+                    Map.entry("categories.created_at", "CURRENT_TIMESTAMP"),
+                    Map.entry("products.price", "0.00"),
+                    Map.entry("products.active", "true"),
+                    Map.entry("orders.status", "'NEW'::character varying"),
+                    Map.entry("orders.created_at", "CURRENT_TIMESTAMP"),
+                    Map.entry("order_items.quantity", "1"),
+                    Map.entry("profiles.score", "0"));
+
+            int assertedColumns = 0;
+            for (Map.Entry<String, List<String[]>> tableEntry : expected.entrySet()) {
+                TableMeta meta = table(model, tableEntry.getKey());
+                assertEquals(tableEntry.getValue().size(), meta.columns().size(),
+                        tableEntry.getKey() + ": column count");
+                for (String[] spec : tableEntry.getValue()) {
+                    ColumnMeta column = meta.columnByName(spec[0]);
+                    String where = tableEntry.getKey() + "." + spec[0];
+                    assertEquals(JDBCType.valueOf(spec[1]), column.sqlType(), where + " sqlType");
+                    assertEquals(spec[2], column.nativeTypeName(), where + " nativeTypeName");
+                    assertEquals(Integer.parseInt(spec[3]), column.size(), where + " size");
+                    assertEquals(Integer.parseInt(spec[4]), column.scale(), where + " scale");
+                    assertEquals(Boolean.parseBoolean(spec[5]), column.nullable(), where + " nullable");
+                    assertEquals(Boolean.parseBoolean(spec[6]), column.autoIncrement(),
+                            where + " autoIncrement");
+                    String expectedDefault = defaults.get(where);
+                    if (Boolean.parseBoolean(spec[6])) {
+                        assertNotNull(column.defaultValueExpr(), where + " sequence default");
+                        assertTrue(column.defaultValueExpr().startsWith("nextval("),
+                                where + " default: " + column.defaultValueExpr());
+                    } else if (expectedDefault != null) {
+                        assertEquals(expectedDefault, column.defaultValueExpr(), where + " default");
+                    } else {
+                        assertNull(column.defaultValueExpr(), where + " must have no default");
+                    }
+                    assertedColumns++;
+                }
+            }
+            assertEquals(44, assertedColumns, "every sandbox column asserted exactly once");
+            // every table's PK is the single id column
+            for (String name : SANDBOX_TABLES) {
+                assertEquals(List.of("id"), table(model, name).primaryKeyColumns(), name + " PK");
+            }
+        }
+    }
+
     private static void assertColumn(ColumnMeta column, JDBCType type, int size, int scale,
                                      boolean nullable, boolean autoIncrement) {
         assertEquals(type, column.sqlType(), column.name() + " sqlType");
