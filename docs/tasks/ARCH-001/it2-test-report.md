@@ -111,3 +111,79 @@ WARN-логи AC-7/AC-8 подтверждены чтением system-err в XM
    `applyDdl`/strip-then-split дублируется в трёх IT-классах (открытая задача testkit).
 5. `@WebMvcTest`/`@DataJpaTest` неприменимы: проект — не Spring-приложение (план §3.2,
    web-модуль будущий); БД-уровень покрыт Testcontainers согласно плану §8.
+
+---
+
+## Повторный прогон после ревью-фиксов (цикл 1/3)
+
+Дата: 2026-12-30. Ветка `feature/ARCH-001-it2-introspection`, базовый коммит фиксов `edf057c`,
+коммит тестировщика `b1601f8`. Windows / cmd.exe, Docker Desktop 29.8.2 доступен.
+
+### СТАТУС: DONE
+
+Дефектов в фиксах F1–F5 не найдено; пробелы покрытия закрыты 9 новыми тестами (только `src/test/`).
+
+### Вердикт по каждому фиксу (проверено чтением кода + прогоном тестов, не по it2-report.md)
+
+| Фикс | Вердикт | Доказательство |
+|---|---|---|
+| **F1** escapePattern + exact post-filter | **ПОДТВЕРЖДЁН** | Код: `escapePattern` экранирует escape-символ, `_`, `%` (JdbcSchemaIntrospector); exact post-filter по TABLE_SCHEM/TABLE_NAME в `readTables`/`readColumnRows`. Unit-фикстура честно эмулирует LIKE (`likeMatches` с escape-семантикой): коллизии `_` в таблице/схеме + драйвер без escape → post-filter. **Пробел закрыт**: `%` и сам escape-символ в именах кодом поддержаны, но тестов не было → добавлены 3 unit + 1 IT (см. ниже). |
+| **F2** литерал-only RHS в BETWEEN/IN/ANY | **ПОДТВЕРЖДЁН** | Код: грамматика `LITERAL_ELEMENT` (числа с опц. знаком/дробью/кастом, строки с опц. кастом); идентификатор → паттерн не матчится → null → WARN. Unit-негативные: BETWEEN с идентификаторами (обе и смешанная границы), IN/ANY с идентификаторами, смешанные списки. IT `multiColumnBetweenAndInChecksAreNotAttributedAndWarnIsLogged` — на живом PG все checks пусты, WARN с обоими constraint-именами (тест сам перехватывает System.err). **AC-7 не сломан**: IT `ac7ChecksAttributedToColumnsAndNoNotNullChecks` — ровно 5 чеков песочницы (age>=18, status IN→ANY-ARRAY с кастами, BETWEEN quantity/score/price) атрибутированы. Пробел закрыт: отрицательные/дробные литералы и пустая строка (+2 unit). |
+| **F3** однократное чтение колонок | **ПОДТВЕРЖДЁН** | Код: `readColumnRows` один раз, имена передаются в `readChecks` — второго `getColumns` нет. Unit-счётчик `getColumnsCalls == 1` на таблицу + CHECK из тех же строк. Пробел закрыт: счётчик на 3 таблицах → ровно 3 вызова (+1 unit). |
+| **F4** граница слова CHECK | **ПОДТВЕРЖДЁН** | Код: regex `^CHECK(?=[\s(])\s*` (case-insensitive). Unit `checkPrefixIsStrippedOnlyAtWordBoundary` (`checkout >= 0`, `CHECK (checkout >= 0)`, `CHECK(checkout >= 0)`, lowercase). Пробел закрыт: +1 IT на живом PG — `chk_payments_checkout` реально атрибутирован колонке checkout. |
+| **F5** exact-match сначала | **ПОДТВЕРЖДЁН** | Код: `resolveColumn` — exact, затем lower-case fallback только при единственном кандидате; два case-кандидата → null. Unit: exact-wins, ambiguous ("Age"+age, `AGE >= 18`) → null, single fallback → оригинальное имя. Пробел закрыт: +1 IT — таблица с `"Age"` и `age`, каждый CHECK ложится на свою exact-колонку. Замечание: неоднозначный кандидат на реальном PG структурно недостижим (выражение ссылается на существующую колонку с точным регистром) — unit-покрытия для null-ветки достаточно. |
+
+### Добавленные тесты (коммит `b1601f8`, только src/test/)
+
+| Файл | Тестов | Что закрывает |
+|---|---|---|
+| `kwombo-core/.../introspection/JdbcSchemaIntrospectorTest.java` | +4 | F1: `%` в имени таблицы (`rate%limit` vs `rateXlimit`), `%` в имени схемы (`app%schema` vs `appXschema`), escape-символ `\` в имени (`a\b` vs `ab` — без экранирования самого escape паттерн `a\b` матчился бы с "ab"); F3: ровно 1 вызов getColumns НА КАЖДУЮ из 3 таблиц |
+| `kwombo-core/.../introspection/CheckColumnAttributionTest.java` | +2 | F2: отрицательные/дробные литералы (в т.ч. `(-0.5)::numeric`), пустая строка `''` в сравнении и IN — по-прежнему атрибутируются |
+| `kwombo-dialect-postgres/.../PostgresIntrospectionEdgeCasesIT.java` | +3 | F1 на живом PG: quoted-таблицы `"rate%limit"`/`"a\b"` не смешивают колонки с коллизионными; F4 на живом PG: `CHECK (checkout >= 0)` → checkout; F5 на живом PG: `"Age"`+`age` — каждый CHECK на своей exact-колонке |
+
+Без Thread.sleep, без зависимости от порядка; каждый IT — своя свежая случайная схема.
+
+### Регрессия AC-5…AC-8 — всё PASS
+
+- **AC-5**: `ac5EveryColumnMatchesFullExpectedMatrix` — полная матрица 44 колонок × 11 таблиц
+  (sqlType/nativeTypeName/size/scale/nullable/autoIncrement/default + PK каждой таблицы) зелёная.
+- **AC-6**: составной FK `fk_order_items_order_product` — ОДИН ForeignKeyMeta,
+  sourceColumns [order_id, product_id]; self-ref employees; 10==10 зеркальных FK (по instance);
+  2 именованных FK на одну цель не сливаются (EdgeCasesIT).
+- **AC-7**: ровно 5 CHECK песочницы атрибутированы нужным колонкам, ни одного IS NOT NULL;
+  сложные/OR — не атрибутированы, WARN `[chk_guarded_complex, chk_guarded_or]` подтверждён
+  в system-err XML; изоляция схем CHECK-ридера работает в обе стороны.
+- **AC-8**: пустой registry на живом PG — все checks пусты, introspection работает;
+  WARN `DialectRegistry — falling back to GenericDialect` + `NoOpCheckConstraintReader`
+  подтверждены в system-err XML финального прогона.
+
+### ПРОВЕРЕНО (фактические прогоны, числа из XML `*/build/test-results/{test,integrationTest}/TEST-*.xml`)
+
+| Команда | Результат |
+|---|---|
+| `gradlew.bat build integrationTest --no-daemon --rerun-tasks` (на `edf057c`, до моих добавлений) | BUILD SUCCESSFUL in 47s, 54 tasks executed; **111 unit + 26 integration = 137, 0 failures/errors/skipped** — заявленные числа it2-report.md подтверждены |
+| `gradlew.bat build integrationTest --no-daemon --rerun-tasks` (финальный, на `b1601f8`) | BUILD SUCCESSFUL in 47s, 54 tasks executed; **117 unit + 29 integration = 146 тестов, 0 failures/errors/skipped** |
+
+Разбивка финального прогона: model 41, core 50 (CheckColumnAttributionTest 16 +
+JdbcSchemaIntrospectorTest 26 + DialectRegistryTest 3 + GenericDialectTest 4 + smoke 1),
+dialect-postgres 6, testkit 15, smoke cli/mysql/oracle/flyway/liquibase 5 → unit 117;
+PostgresIntrospectionIT 7 + PostgresIntrospectionEdgeCasesIT 12 + PostgresSandboxIT 10 → integration 29.
+
+### Инцидент во время работы (постороннее, не дефект кода)
+
+В процессе работы внешний процесс выполнил `git reset` + `git checkout main`
+(reflog: `checkout: moving from feature/ARCH-001-it2-introspection to main`), из-за чего
+незакоммиченные правки тестов были стёрты переключением ветки. Ветки не переключались мной
+до этого момента; я вернул предписанную ветку `feature/ARCH-001-it2-introspection`
+(единственное переключение — восстановление требуемого заданием состояния), заново применил
+правки, закоммитил `b1601f8` и повторил полный прогон на закоммиченном состоянии.
+Ничего не потеряно: финальные числа сняты после восстановления. Рекомендация оркестратору:
+агенты, меняющие файлы/собирающие проект, должны работать строго по одному (правило QWEN.md).
+
+### РИСКИ И ВОПРОСЫ (актуализация)
+
+1. Прежние риски из первого прогона остаются (nativeTypeName bigserial для IT-4;
+   защитные ветки FK без прямого покрытия; AC-8 через пустой registry, не третью СУБД).
+2. Новых рисков не выявлено. F5-неоднозначность на реальном PG недостижима — риск теоретический.
+3. Постороннее: артефакты отладки в корне репозитория и дублирование applyDdl — без изменений,
+   вне роли tester.
