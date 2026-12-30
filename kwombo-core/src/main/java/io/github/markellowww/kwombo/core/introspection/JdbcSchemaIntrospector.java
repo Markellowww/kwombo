@@ -21,9 +21,7 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
-import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
@@ -104,10 +102,15 @@ public final class JdbcSchemaIntrospector implements SchemaIntrospector {
     // ------------------------------------------------------------------
 
     private static List<TableRef> readTables(DatabaseMetaData md, String schema) throws SQLException {
+        String escape = searchStringEscape(md);
         Set<String> names = new TreeSet<>();
-        try (ResultSet rs = md.getTables(null, schema, "%", new String[]{"TABLE"})) {
+        // schemaPattern is a LIKE pattern: '_' in the schema name must not match any char (review F1).
+        try (ResultSet rs = md.getTables(null, escapePattern(schema, escape), "%", new String[]{"TABLE"})) {
             while (rs.next()) {
-                names.add(rs.getString("TABLE_NAME"));
+                String tableSchema = rs.getString("TABLE_SCHEM");
+                if (schema.equals(tableSchema != null ? tableSchema : schema)) {
+                    names.add(rs.getString("TABLE_NAME"));
+                }
             }
         }
         return names.stream().map(name -> new TableRef(schema, name)).toList();
@@ -115,26 +118,83 @@ public final class JdbcSchemaIntrospector implements SchemaIntrospector {
 
     private List<ColumnMeta> readColumns(DatabaseMetaData md, TableRef table,
                                          SqlDialect dialect, Connection connection) throws SQLException {
-        Map<String, List<CheckConstraint>> checksByColumn =
-                readChecks(connection, table, dialect);
+        // Column rows are read ONCE; raw rows feed CHECK attribution too (review F3 — no second getColumns).
+        List<Map<String, Object>> columnRows = readColumnRows(md, table);
+        Map<String, List<CheckConstraint>> checksByColumn = readChecks(connection, table, dialect,
+                columnRows.stream().map(row -> (String) row.get("COLUMN_NAME")).toList());
         List<ColumnMeta> columns = new ArrayList<>();
-        try (ResultSet rs = md.getColumns(null, table.schema(), table.name(), "%")) {
-            while (rs.next()) {
-                String name = rs.getString("COLUMN_NAME");
-                columns.add(new ColumnMeta(
-                        name,
-                        toJdbcType(rs.getInt("DATA_TYPE"), table, name),
-                        rs.getString("TYPE_NAME"),
-                        rs.getInt("COLUMN_SIZE"),
-                        rs.getInt("DECIMAL_DIGITS"),
-                        rs.getInt("NULLABLE") != DatabaseMetaData.columnNoNulls,
-                        "YES".equalsIgnoreCase(rs.getString("IS_AUTOINCREMENT")),
-                        rs.getString("COLUMN_DEF"),
-                        checksByColumn.getOrDefault(name.toLowerCase(Locale.ROOT), List.of())));
-            }
+        for (Map<String, Object> row : columnRows) {
+            String name = (String) row.get("COLUMN_NAME");
+            columns.add(new ColumnMeta(
+                    name,
+                    toJdbcType(((Number) row.get("DATA_TYPE")).intValue(), table, name),
+                    (String) row.get("TYPE_NAME"),
+                    ((Number) row.get("COLUMN_SIZE")).intValue(),
+                    ((Number) row.get("DECIMAL_DIGITS")).intValue(),
+                    ((Number) row.get("NULLABLE")).intValue() != DatabaseMetaData.columnNoNulls,
+                    "YES".equalsIgnoreCase((String) row.get("IS_AUTOINCREMENT")),
+                    (String) row.get("COLUMN_DEF"),
+                    checksByColumn.getOrDefault(name, List.of())));
         }
         columns.sort(Comparator.comparing(ColumnMeta::name));
         return columns;
+    }
+
+    /**
+     * Reads getColumns rows once into memory. schemaPattern/tablePattern are LIKE
+     * patterns — escaped so '_'/'%' inside names match literally (review F1); an exact
+     * post-filter guards against a driver that returns an empty search-string escape.
+     */
+    private static List<Map<String, Object>> readColumnRows(DatabaseMetaData md, TableRef table)
+            throws SQLException {
+        String escape = searchStringEscape(md);
+        List<Map<String, Object>> rows = new ArrayList<>();
+        try (ResultSet rs = md.getColumns(null, escapePattern(table.schema(), escape),
+                escapePattern(table.name(), escape), "%")) {
+            while (rs.next()) {
+                String rowSchema = rs.getString("TABLE_SCHEM");
+                String rowTable = rs.getString("TABLE_NAME");
+                if ((rowSchema == null || rowSchema.equals(table.schema())) && rowTable.equals(table.name())) {
+                    Map<String, Object> row = new HashMap<>();
+                    row.put("COLUMN_NAME", Objects.requireNonNull(rs.getString("COLUMN_NAME"), "COLUMN_NAME"));
+                    row.put("DATA_TYPE", rs.getInt("DATA_TYPE"));
+                    row.put("TYPE_NAME", Objects.requireNonNull(rs.getString("TYPE_NAME"), "TYPE_NAME"));
+                    row.put("COLUMN_SIZE", rs.getInt("COLUMN_SIZE"));
+                    row.put("DECIMAL_DIGITS", rs.getInt("DECIMAL_DIGITS"));
+                    row.put("NULLABLE", rs.getInt("NULLABLE"));
+                    row.put("IS_AUTOINCREMENT", rs.getString("IS_AUTOINCREMENT"));
+                    row.put("COLUMN_DEF", rs.getString("COLUMN_DEF")); // nullable: no DEFAULT clause
+                    rows.add(row);
+                }
+            }
+        }
+        return rows;
+    }
+
+    /**
+     * Driver's LIKE escape string for metadata pattern arguments; {@code "\\"} when the
+     * driver declares none (PG/MySQL/H2 convention). An empty non-null value means the
+     * driver does not support escaping — exact post-filtering keeps results correct.
+     */
+    private static String searchStringEscape(DatabaseMetaData md) throws SQLException {
+        String escape = md.getSearchStringEscape();
+        return escape == null ? "\\" : escape;
+    }
+
+    /** Escapes the LIKE escape char itself plus '_' and '%' so the name matches literally (review F1). */
+    private static String escapePattern(String name, String escape) {
+        if (escape.isEmpty()) {
+            return name;
+        }
+        StringBuilder escaped = new StringBuilder();
+        for (int i = 0; i < name.length(); i++) {
+            char c = name.charAt(i);
+            if (escape.indexOf(c) >= 0 || c == '_' || c == '%') {
+                escaped.append(escape);
+            }
+            escaped.append(c);
+        }
+        return escaped.toString();
     }
 
     private static JDBCType toJdbcType(int dataType, TableRef table, String column) {
@@ -152,17 +212,11 @@ public final class JdbcSchemaIntrospector implements SchemaIntrospector {
     // ------------------------------------------------------------------
 
     private Map<String, List<CheckConstraint>> readChecks(Connection connection, TableRef table,
-                                                          SqlDialect dialect) throws SQLException {
+                                                          SqlDialect dialect, List<String> columnNames)
+            throws SQLException {
         List<CheckConstraint> checks = dialect.checkConstraintReader().read(connection, table);
         if (checks.isEmpty()) {
             return Map.of();
-        }
-        Set<String> columnNames = new LinkedHashSet<>();
-        try (ResultSet rs = connection.getMetaData()
-                .getColumns(null, table.schema(), table.name(), "%")) {
-            while (rs.next()) {
-                columnNames.add(rs.getString("COLUMN_NAME").toLowerCase(Locale.ROOT));
-            }
         }
         Map<String, List<CheckConstraint>> attributed = new HashMap<>();
         List<String> skipped = new ArrayList<>();

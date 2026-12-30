@@ -243,6 +243,74 @@ class PostgresIntrospectionEdgeCasesIT {
     }
 
     // ------------------------------------------------------------------
+    // Review F2 on live PG: multi-column BETWEEN / IN — not attributed, WARN logged
+    // ------------------------------------------------------------------
+
+    @Test
+    void multiColumnBetweenAndInChecksAreNotAttributedAndWarnIsLogged() throws Exception {
+        try (Connection connection = connectToFreshSchema()) {
+            execute(connection, "CREATE TABLE priced ("
+                    + "id BIGSERIAL PRIMARY KEY, "
+                    + "price NUMERIC(10,2) NOT NULL, "
+                    + "min_price NUMERIC(10,2) NOT NULL, "
+                    + "max_price NUMERIC(10,2) NOT NULL, "
+                    + "status VARCHAR(10) NOT NULL, "
+                    + "a_status VARCHAR(10) NOT NULL, "
+                    + "b_status VARCHAR(10) NOT NULL, "
+                    + "CONSTRAINT chk_priced_range CHECK (price BETWEEN min_price AND max_price), "
+                    + "CONSTRAINT chk_priced_status_cols CHECK (status IN (a_status, b_status)))");
+
+            // slf4j-simple default output choice reads System.err dynamically — capture the WARN.
+            java.io.ByteArrayOutputStream captured = new java.io.ByteArrayOutputStream();
+            java.io.PrintStream originalErr = System.err;
+            SchemaModel model;
+            System.setErr(new java.io.PrintStream(captured, true, java.nio.charset.StandardCharsets.UTF_8));
+            try {
+                model = introspect(connection);
+            } finally {
+                System.setErr(originalErr);
+            }
+
+            TableMeta meta = model.get(new TableRef(connection.getSchema(), "priced"));
+            for (ColumnMeta column : meta.columns()) {
+                assertTrue(column.checks().isEmpty(),
+                        "multi-column CHECK must not be attributed to " + column.name()
+                                + ": " + column.checks());
+            }
+            String log = captured.toString(java.nio.charset.StandardCharsets.UTF_8);
+            assertTrue(log.contains("not attributed") && log.contains("chk_priced_range"),
+                    "WARN about unattributed chk_priced_range expected, got: " + log);
+            assertTrue(log.contains("chk_priced_status_cols"),
+                    "WARN about unattributed chk_priced_status_cols expected, got: " + log);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Review F1 on live PG: '_' in table names is a LIKE wildcard — columns must not mix
+    // ------------------------------------------------------------------
+
+    @Test
+    void underscoreTableNamesDoNotMixColumnsOnRealPostgres() throws Exception {
+        try (Connection connection = connectToFreshSchema()) {
+            execute(connection, "CREATE TABLE order_items ("
+                    + "order_id BIGINT NOT NULL, quantity INTEGER NOT NULL)");
+            // quoted: PG folds unquoted identifiers to lower case — we need a literal 'X' collision
+            execute(connection, "CREATE TABLE \"orderXitems\" ("
+                    + "other_col VARCHAR(10), amount NUMERIC(8,2))");
+            SchemaModel model = introspect(connection);
+            String schema = connection.getSchema();
+            assertEquals(List.of("order_id", "quantity"),
+                    model.get(new TableRef(schema, "order_items")).columns().stream()
+                            .map(ColumnMeta::name).toList(),
+                    "orderXitems columns must NOT leak into order_items (LIKE '_')");
+            assertEquals(List.of("amount", "other_col"),
+                    model.get(new TableRef(schema, "orderXitems")).columns().stream()
+                            .map(ColumnMeta::name).toList(),
+                    "order_items columns must NOT leak into orderXitems");
+        }
+    }
+
+    // ------------------------------------------------------------------
     // AC-6 mirror content on the sandbox-like shared target + concurrency
     // ------------------------------------------------------------------
 

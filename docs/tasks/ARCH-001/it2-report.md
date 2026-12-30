@@ -107,3 +107,68 @@
    (`ci-*.log`, `tc-*.jar`, `dj-*.jar`, `deps*.txt` и т.п.) — вне .gitignore, кандидаты на уборку
    отдельной задачей; `PostgresSandboxIT.applyDdl` дублирует strip-then-split (открытая задача
    testkit из lessons №4) — новый IT-тест следует тому же образцу.
+
+## Исправления после ревью (цикл 1/3)
+
+Дата: 2026-12-30. Reviewer NEEDS_FIX (F1–F5) → developer, ветка та же.
+
+### F1 MAJOR — LIKE-экранирование schema/table в getTables/getColumns
+`JdbcSchemaIntrospector`: добавлены `searchStringEscape(md)` (escape драйвера через
+`DatabaseMetaData.getSearchStringEscape()`; null → `"\\"` — конвенция PG/MySQL/H2) и
+`escapePattern(name, escape)` — экранирует сам escape-символ, `_` и `%`. Применено к
+schemaPattern в `getTables` и schemaPattern/tablePattern в `getColumns`.
+`getPrimaryKeys`/`getImportedKeys`/`getIndexInfo` принимают точные имена — не тронуты.
+Дополнительная защита: exact post-filter по `TABLE_SCHEM`/`TABLE_NAME` в возвращённых
+строках — корректность сохраняется даже для драйвера с пустым escape (escape не поддерживается).
+Доказательство: unit-фикстура теперь эмулирует LIKE-семантику (matcher `_`/`%`/escape) —
+`underscoreInTableNameDoesNotMixColumnsOfCollidingTable` (order_items/orderXitems),
+`underscoreInSchemaNameDoesNotMixTablesOfCollidingSchema` (app_schema/appXschema),
+`driverWithoutSearchStringEscapeStillGetsExactColumnsViaPostFilter`;
+IT на живом PG: `underscoreTableNamesDoNotMixColumnsOnRealPostgres`
+(таблица `"orderXitems"` создана quoted — PG иначе фолдит регистр).
+
+### F2 MAJOR — литералы-only в BETWEEN/IN/= ANY (план §4.2)
+`CheckColumnAttribution`: `.+`-заглушки заменены грамматикой `LITERAL_ELEMENT`
+(число/строка с опциональным кастом; каст разрешён и у строк — PG-форма `'NEW'::character varying`).
+Идентификатор в границах BETWEEN или элементах IN/ANY → паттерн не матчится → `null` →
+WARN introspector'а со списком constraint-имён. EQ_ANY теперь распознаёт именно ARRAY-форму.
+Тесты unit: `price BETWEEN min_price AND max_price` → null (и смешанная граница `0 AND max_price`),
+`status IN (a, b)` → null, ANY-ARRAY с идентификаторами → null, литералы с кастами — атрибутируются.
+IT на живом PG: `multiColumnBetweenAndInChecksAreNotAttributedAndWarnIsLogged` — все checks пусты,
+WARN перехвачен (slf4j-simple пишет в динамический System.err) и содержит оба constraint-имени.
+
+### F3 MINOR — колонки читаются один раз
+`readColumns` читает строки `getColumns` один раз (`readColumnRows`), имена передаются в
+`readChecks(connection, table, dialect, columnNames)`; повторного `getColumns` ради атрибуции нет.
+Unit `columnsAreReadOnceAndChecksAttributedFromTheSameRows` доказывает: счётчик вызовов
+`getColumns` == 1 на таблицу, CHECK атрибутирован из тех же строк.
+
+### F4 MINOR — граница слова у префикса CHECK
+Вместо `startsWith("CHECK")` — regex `^CHECK(?=[\s(])\s*` (case-insensitive): колонка
+`checkout` больше не обрезается. Тест `checkPrefixIsStrippedOnlyAtWordBoundary`
+(`checkout >= 0`, `CHECK (checkout >= 0)`, `CHECK(checkout >= 0)`).
+
+### F5 MINOR — exact-match прежде case-insensitive
+Выбран вариант «exact-match сначала + lower-case fallback»: `attribute` принимает
+ОРИГИНАЛЬНЫЕ имена колонок (`Collection<String>`), возвращает оригинальное имя.
+Fallback срабатывает только при ЕДИНСТВЕННОМ case-отличном кандидате; при двух колонках,
+отличающихся только регистром ("Age" и age), неоднозначный кандидат → null (не угадываем).
+Тесты: `exactMatchWinsOverCaseInsensitiveFallback`, `ambiguousCaseOnlyMatchIsNotAttributed`,
+`unambiguousCaseInsensitiveFallbackReturnsOriginalColumnName`.
+
+### Проверено (фактические прогоны после фиксов)
+
+| Команда | Результат |
+|---|---|
+| `gradlew.bat :kwombo-core:compileJava --no-daemon` | BUILD SUCCESSFUL |
+| `gradlew.bat :kwombo-core:test --no-daemon` | BUILD SUCCESSFUL (44 теста core, 0 failures) |
+| `gradlew.bat :kwombo-dialect-postgres:compileTestJava --no-daemon` | BUILD SUCCESSFUL |
+| `gradlew.bat build integrationTest --no-daemon --rerun-tasks` (Docker Desktop) | BUILD SUCCESSFUL in 3m 27s; **111 unit + 26 integration = 137 тестов, 0 failures** (XML `*/build/test-results/`) |
+
+Число тестов: **+14 новых** (8 `CheckColumnAttributionTest`, 4 `JdbcSchemaIntrospectorTest`,
+2 `PostgresIntrospectionEdgeCasesIT`) → стало **137** (111 unit + 26 integration), т.е. до фиксов
+было 123 (97 unit + 26 integration). Ни один существующий тест не отключён и не ослаблен.
+
+Промежуточные падения (исправлены в этом же цикле, до финального прогона): NPE в unit-фикстуре
+(getPrimaryKeys искал таблицу только в дефолтной схеме) и в IT (PG фолдит некавыченные
+идентификаторы в lower case — коллизионная таблица создаётся quoted).

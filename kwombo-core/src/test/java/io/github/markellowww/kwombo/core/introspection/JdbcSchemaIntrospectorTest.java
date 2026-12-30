@@ -1,6 +1,9 @@
 package io.github.markellowww.kwombo.core.introspection;
 
+import io.github.markellowww.kwombo.core.spi.CheckConstraintReader;
 import io.github.markellowww.kwombo.core.spi.DialectRegistry;
+import io.github.markellowww.kwombo.core.spi.SqlDialect;
+import io.github.markellowww.kwombo.model.CheckConstraint;
 import io.github.markellowww.kwombo.model.ColumnMeta;
 import io.github.markellowww.kwombo.model.ForeignKeyMeta;
 import io.github.markellowww.kwombo.model.SchemaModel;
@@ -24,7 +27,6 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
-import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
@@ -52,11 +54,29 @@ class JdbcSchemaIntrospectorTest {
     private static final class Db {
         String productName = "FixtureDB";
         String defaultSchema = SCHEMA;
-        final Map<String, Table> tables = new LinkedHashMap<>();
+        /** LIKE escape string the "driver" declares; "" = escaping not supported. */
+        String searchStringEscape = "\\";
+        int getColumnsCalls;
+        final Map<String, Map<String, Table>> schemas = new LinkedHashMap<>();
+
+        Db() {
+            schemas.put(SCHEMA, new LinkedHashMap<>());
+        }
+
+        Map<String, Table> tables() {
+            return schemas.get(SCHEMA);
+        }
 
         Table table(String name) {
             Table t = new Table(name);
-            tables.put(name, t);
+            tables().put(name, t);
+            return t;
+        }
+
+        /** Table in an explicitly named schema (LIKE-pattern collision fixtures, review F1). */
+        Table table(String schema, String name) {
+            Table t = new Table(name);
+            schemas.computeIfAbsent(schema, k -> new LinkedHashMap<>()).put(name, t);
             return t;
         }
     }
@@ -156,24 +176,103 @@ class JdbcSchemaIntrospectorTest {
                 });
     }
 
+    /**
+     * LIKE-pattern matcher with JDBC search-string-escape semantics (review F1 fixture):
+     * '_' matches any single char, '%' any sequence — unless escaped by the escape string.
+     */
+    private static boolean likeMatches(String value, String pattern, String escape) {
+        return likeHere(value, 0, pattern, 0, escape);
+    }
+
+    private static boolean likeHere(String v, int vi, String p, int pi, String escape) {
+        while (pi < p.length()) {
+            if (!escape.isEmpty() && p.startsWith(escape, pi)) {
+                int literalAt = pi + escape.length();
+                if (literalAt >= p.length() || vi >= v.length() || v.charAt(vi) != p.charAt(literalAt)) {
+                    return false;
+                }
+                vi++;
+                pi = literalAt + 1;
+            } else if (p.charAt(pi) == '%') {
+                for (int skip = vi; skip <= v.length(); skip++) {
+                    if (likeHere(v, skip, p, pi + 1, escape)) {
+                        return true;
+                    }
+                }
+                return false;
+            } else if (p.charAt(pi) == '_') {
+                if (vi >= v.length()) {
+                    return false;
+                }
+                vi++;
+                pi++;
+            } else {
+                if (vi >= v.length() || v.charAt(vi) != p.charAt(pi)) {
+                    return false;
+                }
+                vi++;
+                pi++;
+            }
+        }
+        return vi == v.length();
+    }
+
+    /** Exact-name lookup for getPrimaryKeys/getImportedKeys/getIndexInfo (args[1]=schema, args[2]=table). */
+    private static Table exactTable(Db db, Object[] args) {
+        String schema = args[1] != null ? (String) args[1] : db.defaultSchema;
+        return db.schemas.get(schema).get((String) args[2]);
+    }
+
     private static Connection connection(Db db) {
         DatabaseMetaData metadata = (DatabaseMetaData) Proxy.newProxyInstance(
                 JdbcSchemaIntrospectorTest.class.getClassLoader(),
                 new Class<?>[]{DatabaseMetaData.class},
                 (proxy, method, args) -> switch (method.getName()) {
                     case "getDatabaseProductName" -> db.productName;
+                    case "getSearchStringEscape" -> db.searchStringEscape;
                     case "getTables" -> {
+                        // args[1] = schemaPattern (LIKE), args[2] = tableNamePattern (LIKE)
                         String[] types = (String[]) args[3];
-                        List<Map<String, Object>> rows = db.tables.values().stream()
-                                .filter(t -> List.of(types).contains(t.type))
-                                .map(t -> row("TABLE_NAME", t.name, "TABLE_TYPE", t.type))
-                                .collect(Collectors.toList());
+                        List<Map<String, Object>> rows = new ArrayList<>();
+                        for (Map.Entry<String, Map<String, Table>> schema : db.schemas.entrySet()) {
+                            if (args[1] != null && !likeMatches(schema.getKey(), (String) args[1], db.searchStringEscape)) {
+                                continue;
+                            }
+                            for (Table t : schema.getValue().values()) {
+                                if (List.of(types).contains(t.type)
+                                        && likeMatches(t.name, (String) args[2], db.searchStringEscape)) {
+                                    rows.add(row("TABLE_SCHEM", schema.getKey(),
+                                            "TABLE_NAME", t.name, "TABLE_TYPE", t.type));
+                                }
+                            }
+                        }
                         yield resultSet(rows);
                     }
-                    case "getColumns" -> resultSet(db.tables.get((String) args[2]).columns);
-                    case "getPrimaryKeys" -> resultSet(db.tables.get((String) args[2]).pkRows);
-                    case "getImportedKeys" -> resultSet(db.tables.get((String) args[2]).fkRows);
-                    case "getIndexInfo" -> resultSet(db.tables.get((String) args[2]).indexRows);
+                    case "getColumns" -> {
+                        // args[1] = schemaPattern, args[2] = tableNamePattern — both LIKE (review F1).
+                        db.getColumnsCalls++;
+                        List<Map<String, Object>> rows = new ArrayList<>();
+                        for (Map.Entry<String, Map<String, Table>> schema : db.schemas.entrySet()) {
+                            if (args[1] != null && !likeMatches(schema.getKey(), (String) args[1], db.searchStringEscape)) {
+                                continue;
+                            }
+                            for (Table t : schema.getValue().values()) {
+                                if (likeMatches(t.name, (String) args[2], db.searchStringEscape)) {
+                                    for (Map<String, Object> column : t.columns) {
+                                        Map<String, Object> copy = new LinkedHashMap<>(column);
+                                        copy.put("TABLE_SCHEM", schema.getKey());
+                                        copy.put("TABLE_NAME", t.name);
+                                        rows.add(copy);
+                                    }
+                                }
+                            }
+                        }
+                        yield resultSet(rows);
+                    }
+                    // getPrimaryKeys/getImportedKeys/getIndexInfo take EXACT names (no LIKE).
+                    case "getPrimaryKeys" -> resultSet(exactTable(db, args).pkRows);
+                    case "getImportedKeys" -> resultSet(exactTable(db, args).fkRows);
+                    case "getIndexInfo" -> resultSet(exactTable(db, args).indexRows);
                     case "toString" -> "DatabaseMetaData[" + db.productName + "]";
                     default -> throw new UnsupportedOperationException(method.getName());
                 });
@@ -206,7 +305,7 @@ class JdbcSchemaIntrospectorTest {
     @Test
     void fkWithNullSourceColumnIsRejected() {
         Db db = minimalDb();
-        db.tables.get("t").fk("fk_bad", 1, null, "parent", "id");
+        db.tables().get("t").fk("fk_bad", 1, null, "parent", "id");
         IllegalStateException ex = assertThrows(IllegalStateException.class, () -> introspect(db));
         assertTrue(ex.getMessage().contains("fk_bad"), ex.getMessage());
     }
@@ -214,7 +313,7 @@ class JdbcSchemaIntrospectorTest {
     @Test
     void fkWithNullTargetColumnIsRejected() {
         Db db = minimalDb();
-        db.tables.get("t").fk("fk_bad", 1, "parent_id", "parent", null);
+        db.tables().get("t").fk("fk_bad", 1, "parent_id", "parent", null);
         IllegalStateException ex = assertThrows(IllegalStateException.class, () -> introspect(db));
         assertTrue(ex.getMessage().contains("fk_bad"), ex.getMessage());
     }
@@ -438,5 +537,108 @@ class JdbcSchemaIntrospectorTest {
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    // ------------------------------------------------------------------
+    // Review F1: LIKE-pattern escaping — colliding table/schema names must not mix
+    // ------------------------------------------------------------------
+
+    /** order_items vs orderXitems: unescaped '_' would return BOTH tables' columns. */
+    private static Db collidingTablesDb() {
+        Db db = new Db();
+        db.table("order_items")
+                .column("order_id", JDBCType.BIGINT)
+                .column("quantity", JDBCType.INTEGER);
+        db.table("orderXitems")
+                .column("other_col", JDBCType.VARCHAR)
+                .column("amount", JDBCType.NUMERIC);
+        return db;
+    }
+
+    @Test
+    void underscoreInTableNameDoesNotMixColumnsOfCollidingTable() throws Exception {
+        SchemaModel model = introspect(collidingTablesDb());
+        assertEquals(List.of("order_id", "quantity"),
+                model.get(new TableRef(SCHEMA, "order_items")).columns().stream()
+                        .map(ColumnMeta::name).toList(),
+                "orderXitems columns must NOT leak into order_items");
+        assertEquals(List.of("amount", "other_col"),
+                model.get(new TableRef(SCHEMA, "orderXitems")).columns().stream()
+                        .map(ColumnMeta::name).toList(),
+                "order_items columns must NOT leak into orderXitems");
+    }
+
+    @Test
+    void underscoreInSchemaNameDoesNotMixTablesOfCollidingSchema() throws Exception {
+        Db db = new Db();
+        db.table("app_schema", "orders").column("id", JDBCType.INTEGER);
+        db.table("appXschema", "orders").column("foreign_col", JDBCType.VARCHAR);
+        SchemaModel model = new JdbcSchemaIntrospector(new DialectRegistry(List.of()))
+                .introspect(connection(db), "app_schema");
+        assertEquals(List.of(new TableRef("app_schema", "orders")),
+                new ArrayList<>(model.tables().keySet()),
+                "unescaped schema '_' would pull in appXschema tables");
+        assertEquals(List.of("id"), model.get(new TableRef("app_schema", "orders")).columns().stream()
+                .map(ColumnMeta::name).toList());
+    }
+
+    @Test
+    void driverWithoutSearchStringEscapeStillGetsExactColumnsViaPostFilter() throws Exception {
+        Db db = collidingTablesDb();
+        db.searchStringEscape = ""; // driver declares: escaping not supported
+        SchemaModel model = introspect(db);
+        assertEquals(List.of("order_id", "quantity"),
+                model.get(new TableRef(SCHEMA, "order_items")).columns().stream()
+                        .map(ColumnMeta::name).toList(),
+                "exact post-filter must drop LIKE-colliding rows even without escape support");
+        assertEquals(List.of("amount", "other_col"),
+                model.get(new TableRef(SCHEMA, "orderXitems")).columns().stream()
+                        .map(ColumnMeta::name).toList());
+    }
+
+    // ------------------------------------------------------------------
+    // Review F3: columns read ONCE — CHECK attribution reuses the same rows
+    // ------------------------------------------------------------------
+
+    /** Minimal dialect for the fixture DB that returns one raw CHECK for table t. */
+    private static SqlDialect fixtureCheckDialect(CheckConstraint check) {
+        return new SqlDialect() {
+            @Override
+            public String id() {
+                return "fixture";
+            }
+
+            @Override
+            public boolean supports(DatabaseMetaData metadata) {
+                return true;
+            }
+
+            @Override
+            public CheckConstraintReader checkConstraintReader() {
+                return (connection, table) -> "t".equals(table.name()) ? List.of(check) : List.of();
+            }
+
+            @Override
+            public String quoteIdentifier(String identifier) {
+                return "\"" + identifier + "\"";
+            }
+
+            @Override
+            public String formatLiteral(Object value, ColumnMeta column) {
+                return String.valueOf(value);
+            }
+        };
+    }
+
+    @Test
+    void columnsAreReadOnceAndChecksAttributedFromTheSameRows() throws Exception {
+        Db db = new Db();
+        db.table("t").column("age", JDBCType.INTEGER).column("id", JDBCType.INTEGER).pk(1, "id");
+        CheckConstraint check = new CheckConstraint("chk_t_age", "(age >= 18)");
+        SchemaModel model = new JdbcSchemaIntrospector(
+                new DialectRegistry(List.of(fixtureCheckDialect(check))))
+                .introspect(connection(db), SCHEMA);
+        assertEquals(1, db.getColumnsCalls, "getColumns must be called ONCE per table (review F3)");
+        assertEquals(List.of(check), model.get(new TableRef(SCHEMA, "t")).columnByName("age").checks());
     }
 }

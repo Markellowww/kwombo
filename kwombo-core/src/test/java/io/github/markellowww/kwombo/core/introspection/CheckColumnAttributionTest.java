@@ -66,4 +66,91 @@ class CheckColumnAttributionTest {
         // cast type name must not be mistaken for a column
         assertNull(CheckColumnAttribution.attribute("CHECK ((numeric >= 1))", COLUMNS));
     }
+
+    // ------------------------------------------------------------------
+    // Review F2: BETWEEN bounds / IN / ANY elements must be literals — identifiers -> null
+    // ------------------------------------------------------------------
+
+    @Test
+    void betweenWithIdentifierBoundsIsNotAttributed() {
+        Set<String> columns = Set.of("price", "min_price", "max_price");
+        assertNull(CheckColumnAttribution.attribute(
+                "CHECK ((price BETWEEN min_price AND max_price))", columns),
+                "multi-column BETWEEN must not be attributed to price (plan §4.2)");
+        assertNull(CheckColumnAttribution.attribute(
+                "CHECK ((price BETWEEN 0 AND max_price))", columns),
+                "even one identifier bound makes the check multi-column");
+        assertNull(CheckColumnAttribution.attribute("price BETWEEN min_price AND max_price", columns));
+        // literal bounds still work
+        assertEquals("price",
+                CheckColumnAttribution.attribute("CHECK ((price BETWEEN 0 AND 1000))", columns));
+    }
+
+    @Test
+    void inListWithIdentifierElementsIsNotAttributed() {
+        Set<String> columns = Set.of("status", "a", "b");
+        assertNull(CheckColumnAttribution.attribute("status IN (a, b)", columns),
+                "identifiers as IN elements are column references, not literals");
+        assertNull(CheckColumnAttribution.attribute("CHECK ((status IN ('NEW', a)))", columns),
+                "mixed literal/identifier list must not be attributed");
+        assertEquals("status", CheckColumnAttribution.attribute("status IN ('NEW', 'DONE')", columns));
+    }
+
+    @Test
+    void eqAnyArrayWithIdentifierElementsIsNotAttributed() {
+        Set<String> columns = Set.of("status", "a", "b");
+        assertNull(CheckColumnAttribution.attribute(
+                "CHECK (((status)::text = ANY ((ARRAY[a, b])::text[])))", columns));
+        assertNull(CheckColumnAttribution.attribute(
+                "CHECK (((status)::text = ANY ((ARRAY['NEW'::character varying, a])::text[])))", columns));
+    }
+
+    @Test
+    void literalsWithCastsAreAcceptedInBetweenAndIn() {
+        assertEquals("price", CheckColumnAttribution.attribute(
+                "CHECK ((price BETWEEN (0)::numeric AND (1000)::numeric))", COLUMNS));
+        assertEquals("status", CheckColumnAttribution.attribute(
+                "CHECK ((status IN ('NEW'::character varying, 'DONE'::character varying)))", COLUMNS));
+        assertEquals("status", CheckColumnAttribution.attribute(
+                "status = ANY (ARRAY['NEW', 'DONE'])", COLUMNS));
+    }
+
+    // ------------------------------------------------------------------
+    // Review F4: CHECK prefix requires a word boundary — column "checkout" survives
+    // ------------------------------------------------------------------
+
+    @Test
+    void checkPrefixIsStrippedOnlyAtWordBoundary() {
+        Set<String> columns = Set.of("checkout");
+        assertEquals("checkout", CheckColumnAttribution.attribute("checkout >= 0", columns));
+        assertEquals("checkout", CheckColumnAttribution.attribute("CHECK (checkout >= 0)", columns));
+        assertEquals("checkout", CheckColumnAttribution.attribute("CHECK(checkout >= 0)", columns));
+        // lowercase keyword form is also stripped, but never a prefix of an identifier
+        assertEquals("checkout", CheckColumnAttribution.attribute("check (checkout >= 0)", columns));
+    }
+
+    // ------------------------------------------------------------------
+    // Review F5: exact match first; case-insensitive fallback must not merge "Age"/age
+    // ------------------------------------------------------------------
+
+    @Test
+    void exactMatchWinsOverCaseInsensitiveFallback() {
+        Set<String> columns = Set.of("Age", "age");
+        assertEquals("age", CheckColumnAttribution.attribute("CHECK ((age >= 18))", columns));
+        assertEquals("Age", CheckColumnAttribution.attribute("CHECK ((\"Age\" >= 18))", columns));
+    }
+
+    @Test
+    void ambiguousCaseOnlyMatchIsNotAttributed() {
+        Set<String> columns = Set.of("Age", "age");
+        assertNull(CheckColumnAttribution.attribute("CHECK ((AGE >= 18))", columns),
+                "AGE matches both Age and age — refuse to guess");
+    }
+
+    @Test
+    void unambiguousCaseInsensitiveFallbackReturnsOriginalColumnName() {
+        Set<String> columns = Set.of("Age");
+        assertEquals("Age", CheckColumnAttribution.attribute("CHECK ((age >= 18))", columns),
+                "single case-distinct candidate: attribute to the ORIGINAL column name");
+    }
 }
