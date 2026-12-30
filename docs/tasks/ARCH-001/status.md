@@ -10,7 +10,11 @@
 | reviewer / security | DONE (APPROVED) | Цикл 1/3: B-1 exec-бит исправлен. Цикл 2/3: фикс CI (testcontainers 1.21.4 + slf4j binding), reviewer APPROVED повторно |
 | documenter / github-devops (draft PR) | DONE | Draft PR #1: https://github.com/Markellowww/kwombo/pull/1 (base main). Дефолтная ветка main. Remote обновлён на kwombo. CI: unit PASS, integration PASS |
 
-**Что дальше:** IT-0 полностью завершена (CI зелёный, PR #1 draft). Merge PR #1 — только человек. Следующая итерация: IT-1 — доменная модель (7 records в kwombo-model), ветка feature/ARCH-001-it1-model от текущей feature-ветки (пока PR #1 не смержен).
+**Что дальше:** PR #1 СМЕРЖЕН человеком (2588713), knowledge обновлён (docs/kb, a820aa4). IT-1 (доменная модель): developer DONE (1a8125f), tester DONE (278d38b; 41 тест модуля / 63 всего, AC-3/AC-4 PASS), reviewer APPROVED (minor: инвариант FK перенесён в IT-2). Ветка feature/ARCH-001-it1-model готова — ждём решения человека о push + draft PR.
+
+## Заметки для следующих итераций
+- IT-2: инвариант FK (непустые sourceColumns, равенство длин source/target) — решением архитектора (minor ревью IT-1).
+- IT-3/IT-5: детерминированный обход SchemaModel.tables (Map.copyOf не гарантирует порядок итерации) — важно для seed/AC-18.
 
 ## Примечания
 - Корневая причина падения CI: Docker Engine 29 на ubuntu-runner требует API ≥ 1.40; testcontainers 1.21.3 слал 1.32. Фикс: bump до 1.21.4 (коммиты 0342eaa, 86e76ef).
