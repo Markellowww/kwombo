@@ -82,3 +82,19 @@
 - AC-2 нужно подтвердить прогоном при доступном Docker (tester/CI). DDL MySQL/Oracle написаны по
   документированной диалектной специфике, но на живых СУБД не проверялись (по плану — IT-8/IT-9).
 - Версии библиотек — стабильные на момент подбора; при необходимости обновляются в одном месте (toml).
+
+## Исправления после ревью (цикл 1/3, 2026-12-30)
+
+- **B-1 (BLOCKER)**: `git update-index --chmod=+x gradlew` — режим в индексе изменён
+  100644 → **100755** (проверено `git ls-files -s gradlew`), иначе CI на ubuntu-latest
+  падал бы с Permission denied при `./gradlew`.
+- **M-1**: добавлен `.gitattributes`: `gradlew text eol=lf`, `*.bat text eol=crlf`,
+  `*.sql text eol=lf`, `gradle/wrapper/gradle-wrapper.jar binary`.
+- **M-2**: `.github/workflows/build.yml` — добавлен `permissions: contents: read` на уровне
+  workflow; триггер `push` сужен до `main` (`pull_request` оставлен).
+- **M-6**: из корневого `build.gradle.kts` убран лишний плагин `java`
+  (`shadow apply false` оставлен; модули применяют `java-library` сами).
+- M-3/M-4/M-5/M-8 не трогались — запланированы на следующие итерации.
+- Проверка: `gradlew.bat build --no-daemon` — BUILD SUCCESSFUL; дополнительно
+  `gradlew.bat clean build --no-daemon` — BUILD SUCCESSFUL (53 tasks executed, все unit-тесты
+  реально прогнаны, не up-to-date). AC-2 по-прежнему требует Docker (CI/tester).
