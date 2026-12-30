@@ -1,11 +1,19 @@
-# Конвенции kwombo (принято на ARCH-001 / IT-0)
+# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1)
 
 Источники: `docs/tasks/ARCH-001/task.md` (решения человека 2026-12-30), `plan.md`,
+`it1-report.md` / `it1-test-report.md` (решения контракта модели, приняты тестировщиком),
 `build.gradle.kts`, `gradle/libs.versions.toml`, `.gitattributes`, `.github/workflows/build.yml`.
 
 ## Язык и код
 - **Java 17** (Gradle toolchain 17, авто-провижининг через foojay-resolver-convention 0.8.0). НЕ Kotlin.
 - Доменная модель — **records**, списки через `List.copyOf` (immutable).
+- **Защитные копии в компактных конструкторах records** (IT-1): все коллекции —
+  `List.copyOf` / `Map.copyOf` прямо в компактном конструкторе (двойная защита: мутация
+  исходной коллекции не влияет на record, возвращённая коллекция немодифицируема);
+  `Objects.requireNonNull` на обязательных полях. Проверять тестами обе стороны.
+- **Nullable по смыслу домена** (IT-1): `ColumnMeta.nativeTypeName` (неизвестный native type)
+  и `ColumnMeta.defaultValueExpr` (нет DEFAULT) допускают null — без requireNonNull,
+  документировать в javadoc. Остальные поля обязательны.
 - Базовый пакет **`io.github.markellowww.kwombo`**; подпакеты `.model`, `.core.*` (spi/introspection/graph/generation/plan/export/api), `.dialect.postgres|mysql|oracle`, `.adapter.flyway|liquibase`, `.cli`, `.testkit`.
 - Логирование — SLF4J API (`slf4j-api` в core); в тестах binding `slf4j-simple` через `testRuntimeOnly` (см. lessons.md №3).
 
