@@ -10,4 +10,4 @@
 | reviewer / security | DONE (APPROVED) | Цикл 1/3: B-1 исправлен (8a9f4e1), tester повторно 33/33 PASS, reviewer APPROVED. Условия: зелёный CI на PR; акцепт человеком M-7 |
 | documenter / github-devops (draft PR) | PENDING | Вопрос человеку: push ветки + draft PR; в репозитории нет ветки main |
 
-**Что дальше:** архитектор готовит plan.md, затем показываем план человеку и ждём «ок».
+**Что дальше:** IT-0 одобрена, M-7 акцептован человеком (2026-12-30). github-devops: main из корневого коммита 6e90ed5, push feature-ветки, draft PR, проверка CI. Затем IT-1 (доменная модель). Merge — только человек.
