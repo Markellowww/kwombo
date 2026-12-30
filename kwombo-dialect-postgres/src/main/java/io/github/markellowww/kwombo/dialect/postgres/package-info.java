@@ -1,6 +1,5 @@
 /**
- * PostgreSQL dialect: identifier quoting, literal formatting, CHECK constraint reader.
- *
- * <p>Implemented in iteration IT-2; this package is a placeholder.
+ * PostgreSQL dialect: identifier quoting, literal formatting, CHECK constraint reader
+ * ({@code pg_constraint} with a schema filter). Registered via {@code META-INF/services}.
  */
 package io.github.markellowww.kwombo.dialect.postgres;
