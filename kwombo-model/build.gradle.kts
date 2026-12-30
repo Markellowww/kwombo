@@ -1,0 +1,1 @@
+// Pure domain records (plan §3.2). Dependencies: JDK only — intentionally empty.
