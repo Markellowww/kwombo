@@ -92,3 +92,51 @@ constraints реально enforced (проверено нарушениями �
    в IT-2, когда появятся логируемые классы.
 4. Локальный Gradle запускался на JDK 21 (JAVA_HOME), компиляция и тесты — toolchain Java 17 (как у developer'а).
 5. Параллельные запросы к генератору не тестируются — генератора ещё нет (IT-4+); для IT-0 неприменимо.
+
+---
+
+## Повторный прогон после ревью-фиксов (цикл 1/3)
+
+Дата: 2026-12-30. Коммит: `8a9f4e1` («fix(ARCH-001): IT-0 review fixes — gradlew exec bit, .gitattributes,
+CI permissions»), ветка `feature/ARCH-001-it0-skeleton` (без переключения, без push/merge).
+СТАТУС повторной проверки: **DONE** — инфраструктурные правки ничего не сломали, AC-1 и AC-2 подтверждены повторно.
+
+### Проверено (команды и фактические результаты)
+
+1. `gradlew.bat clean build integrationTest --no-daemon` → **BUILD SUCCESSFUL in 41s,
+   62 actionable tasks: 62 executed**. Чистый прогон с нуля (`clean`): все 9 модулей собрались,
+   unit и Testcontainers-интеграция реально исполнились (не UP-TO-DATE). Docker Desktop доступен:
+   `docker info` → Server Version 29.8.2, OSType linux (WSL2).
+2. Сводка по JUnit XML (все модули, после `clean` — результаты только этого прогона):
+
+   | Suite | tests | failures | errors | skipped |
+   |---|---|---|---|---|
+   | 8 × `*SmokeTest` (model, core, 3 диалекта, 2 адаптера, cli) | 8 | 0 | 0 | 0 |
+   | `SandboxScriptsTest` (unit, testkit) | 15 | 0 | 0 | 0 |
+   | `PostgresSandboxIT` (integration, Testcontainers PG 16) | 10 | 0 | 0 | 0 |
+   | **Итого** | **33** | **0** | **0** | **0** |
+
+3. `git ls-files -s gradlew` → `100755 23d15a9367071145e9c79bb4ddf879d1fbe78b5d 0 gradlew` —
+   **exec-бит установлен** (фикс ревью подтверждён; на Linux-runner'ах CI `./gradlew` запустится).
+4. `.gitattributes` — синтаксис корректен: `gradlew text eol=lf` (LF сохраняется в рабочей копии
+   и в checkout на любом ОС), `*.bat text eol=crlf`, `*.sql text eol=lf`,
+   `gradle/wrapper/gradle-wrapper.jar binary` (jar не нормализуется). Согласовано с exec-битом.
+5. `.github/workflows/build.yml` — YAML синтаксически корректен (просмотр вручную):
+   добавлен `permissions: contents: read` (least privilege, фикс ревью); jobs `unit` (без Docker,
+   `./gradlew build`) и `integration` (`needs: unit`, `./gradlew integrationTest`) согласованы
+   с тегами Gradle; upload-artifact с `if: always()`. Фактический прогон CI не выполнялся (локальная проверка).
+6. Корневой `build.gradle.kts` — root java-плагин убран: `java-library` применяется только в
+   `subprojects {}`, в корне лишь `shadow apply false` + общие настройки. Сборка всех модулей
+   после этого прошла успешно (п.1).
+
+### Матрица AC (без изменений относительно первого прогона)
+
+Матрица покрытия из раздела выше остаётся валидной: тестовый код в коммите `8a9f4e1` не менялся
+(правки только инфраструктурные), состав тестов идентичен — 33 теста, все PASS.
+
+### Риски и вопросы (повторный прогон)
+
+- Новых блокеров нет. Посторонние наблюдения из первого прогона (DDL MySQL/Oracle без живой СУБД,
+  slf4j NOP-warning в testkit) остаются открытыми в рамках своих итераций.
+- В рабочей копии есть незакоммиченное изменение `docs/tasks/ARCH-001/status.md` и untracked `.qwen/` —
+  к коду отношения не имеют, tester их не трогал (кроме данного отчёта).
