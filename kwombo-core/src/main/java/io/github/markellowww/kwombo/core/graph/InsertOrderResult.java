@@ -8,7 +8,10 @@ import java.util.Objects;
 /**
  * Result of {@link DependencyGraph#resolveInsertOrder(TableRef,
  * io.github.markellowww.kwombo.core.spi.GenerationPolicy)}: tables to insert
- * parents-first (the target table is last) plus FKs to fill via deferred UPDATEs.
+ * parents-first (the target table is last in the acyclic case; see
+ * {@link DependencyGraph#resolveInsertOrder(TableRef,
+ * io.github.markellowww.kwombo.core.spi.GenerationPolicy)}) plus FKs to fill
+ * via deferred UPDATEs.
  */
 public record InsertOrderResult(List<TableRef> order, List<DeferredFk> deferred) {
 

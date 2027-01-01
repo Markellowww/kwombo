@@ -10,6 +10,7 @@ import io.github.markellowww.kwombo.testkit.SchemaFixtures;
 import org.junit.jupiter.api.Test;
 
 import java.sql.JDBCType;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashSet;
@@ -24,7 +25,9 @@ import java.util.concurrent.Future;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
@@ -355,18 +358,84 @@ class DependencyGraphEdgeCasesTest {
 
     @Test
     void parallelNullableFkDoesNotDissolveRequiredCycle() {
+        SchemaModel schema = parallelPairCycle(true, false, false);
+        // Deferring only the nullable parallel edge leaves the NOT NULL a->b edge in place;
+        // with wrap off the surviving NOT NULL cycle is unresolvable — an exception, not a hang
+        // (regression for review BLOCKER-1: re-selecting an already removed min-FK_ORDER edge).
+        DependencyGraph graph = DependencyGraph.from(schema);
+        UnresolvableCycleException e = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> assertThrows(UnresolvableCycleException.class,
+                        () -> graph.resolveInsertOrder(SchemaFixtures.ref("par_a"), DEFAULTS)));
+        assertFalse(e.getMessage().contains("fk_par_a_b_opt"),
+                "already deferred FK must not be listed in the exception: " + e.getMessage());
+        assertTrue(e.getMessage().contains("fk_par_a_b_req"), e.getMessage());
+        assertTrue(e.getMessage().contains("fk_par_b_a"), e.getMessage());
+    }
+
+    // ------------------------------------------------------------------
+    // Review BLOCKER-1 regressions: parallel FKs must not stall cycle breaking.
+    // All run under assertTimeoutPreemptively — a hang would otherwise hang CI.
+    // ------------------------------------------------------------------
+
+    /**
+     * Cycle par_a <-> par_b where par_a has TWO parallel FKs to par_b:
+     * {@code fk_par_a_b_opt} (nullable, sorts FIRST by constraint name) and
+     * {@code fk_par_a_b_req} (NOT NULL unless {@code secondNullable}); the back
+     * edge {@code fk_par_b_a} is NOT NULL.
+     */
+    private static SchemaModel parallelPairCycle(boolean firstNullable, boolean secondNullable,
+                                                 boolean backEdgeNullable) {
         TableRef a = SchemaFixtures.ref("par_a");
         TableRef b = SchemaFixtures.ref("par_b");
         SchemaFixtures.TableBuilder aTable = plainTable("par_a");
-        withFkColumn(aTable, "b_req_id", false, "fk_par_a_b_1", b);
-        withFkColumn(aTable, "b_opt_id", true, "fk_par_a_b_2", b);
-        SchemaModel schema = SchemaFixtures.assemble(aTable,
-                withFkColumn(plainTable("par_b"), "a_id", false, "fk_par_b_a", a));
+        withFkColumn(aTable, "b_opt_id", firstNullable, "fk_par_a_b_opt", b);
+        withFkColumn(aTable, "b_req_id", secondNullable, "fk_par_a_b_req", b);
+        return SchemaFixtures.assemble(aTable,
+                withFkColumn(plainTable("par_b"), "a_id", backEdgeNullable, "fk_par_b_a", a));
+    }
 
-        // Deferring only the nullable parallel edge would leave the NOT NULL a->b edge
-        // in place, so the cycle stays unresolvable without wrapInDeferredTransaction.
-        assertThrows(UnresolvableCycleException.class,
-                () -> DependencyGraph.from(schema).resolveInsertOrder(a, DEFAULTS));
+    @Test
+    void twoNullableParallelFksInCycleAreBrokenViaDeferredWithoutHang() {
+        SchemaModel schema = parallelPairCycle(true, true, false);
+        InsertOrderResult result = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> DependencyGraph.from(schema).resolveInsertOrder(SchemaFixtures.ref("par_a"), DEFAULTS));
+
+        assertEquals(2, result.order().size(), "both cycle members present exactly once");
+        // Deferring the min-FK_ORDER nullable edge leaves the cycle alive through the
+        // second parallel edge — it must be deferred too (fresh live candidate, no hang).
+        Set<String> deferredNames = result.deferred().stream()
+                .map(d -> d.fk().constraintName()).collect(Collectors.toSet());
+        assertEquals(Set.of("fk_par_a_b_opt", "fk_par_a_b_req"), deferredNames);
+        assertTopologicalAndComplete(schema, result);
+    }
+
+    @Test
+    void wrapWithParallelFksDefersRemainingRequiredEdgeWithoutHang() {
+        SchemaModel schema = parallelPairCycle(true, false, false);
+        InsertOrderResult result = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> DependencyGraph.from(schema).resolveInsertOrder(SchemaFixtures.ref("par_a"), WRAP));
+
+        assertEquals(2, result.order().size());
+        Set<String> deferredNames = result.deferred().stream()
+                .map(d -> d.fk().constraintName()).collect(Collectors.toSet());
+        // Nullable min edge first, then the live NOT NULL parallel edge via wrap;
+        // with both a->b edges deferred the back edge b->a stays live (no cycle left).
+        assertEquals(Set.of("fk_par_a_b_opt", "fk_par_a_b_req"), deferredNames);
+        assertTopologicalAndComplete(schema, result);
+    }
+
+    @Test
+    void wrapWithAllNotNullParallelFksDefersEveryForwardEdgeWithoutHang() {
+        SchemaModel schema = parallelPairCycle(false, false, false);
+        InsertOrderResult result = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> DependencyGraph.from(schema).resolveInsertOrder(SchemaFixtures.ref("par_a"), WRAP));
+
+        assertEquals(2, result.order().size());
+        Set<String> deferredNames = result.deferred().stream()
+                .map(d -> d.fk().constraintName()).collect(Collectors.toSet());
+        assertEquals(Set.of("fk_par_a_b_opt", "fk_par_a_b_req"), deferredNames,
+                "both parallel forward edges must be deferred; the back edge keeps the order valid");
+        assertTopologicalAndComplete(schema, result);
     }
 
     // ------------------------------------------------------------------

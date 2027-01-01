@@ -125,3 +125,53 @@
 9. Посторонние наблюдения (не правил): артефакты отладки IT-0 в корне репозитория по-прежнему
    вне .gitignore (перечислены в it2-report.md); дублирование strip-then-split в IT-тестах — открытая
    задача testkit (lessons №4).
+
+## Исправления после ревью (цикл 1/3)
+
+Дата: 2027-01-01. Ветка та же, вход HEAD `e226a27`; исправления — коммит
+`fix(ARCH-001): IT-3 review fixes ...` поверх него (хэш — в git log ветки).
+
+### BLOCKER-1 — hang при параллельных FK между парой таблиц цикла (исправлено)
+
+`kwombo-core/.../core/graph/DependencyGraph.java`:
+1. `cycleEdges(cycle, removed)` — теперь принимает `removed` и фильтрует уже удалённые рёбра:
+   на каждом хопе цикла кандидат — `min(FK_ORDER)` среди ЖИВЫХ параллельных рёбер.
+   `chooseBreakingEdge(cycle, policy, removed)` пробрасывает `removed`. Каждая итерация фазы 2
+   гарантированно удаляет новое ребро → завершение ≤ |E| итераций, hang невозможен.
+2. Защитная проверка прогресса в фазе 2: `if (!removed.add(toDefer)) throw IllegalStateException`
+   (fail-fast вместо бесконечного цикла, если инвариант когда-нибудь нарушится).
+3. Побочный эффект фикса 1: в сообщение `UnresolvableCycleException` попадают только живые рёбра —
+   уже отложенные FK больше не перечисляются (проверяется ассертом в тесте).
+
+### MINOR-1/2/3 — Javadoc (исправлено)
+- `DependencyGraph.findCycles()`: «All dependency cycles» → «cycles found by DFS back-edges;
+  not necessarily all elementary cycles» (риск №3 tester'а).
+- `InsertOrderResult`: «target table is last» → «last in the acyclic case; see resolveInsertOrder».
+- `DeferredFk`: убрано «skipped nullable FKs left to the planner» (skipped-рёбра удаляются без DeferredFk).
+
+### Тесты (`DependencyGraphEdgeCasesTest`, 17 → 20; все новые под assertTimeoutPreemptively(10s))
+- `twoNullableParallelFksInCycleAreBrokenViaDeferredWithoutHang` — два nullable параллельных FK
+  (min по FK_ORDER — nullable) + NOT NULL обратное ребро: оба прямых ребра отложены, цикл разорван,
+  без hang. На старом коде сценарий зацикливался.
+- `wrapWithParallelFksDefersRemainingRequiredEdgeWithoutHang` — nullable-min + NOT NULL-parallel,
+  wrap=true: сначала nullable, затем живое NOT NULL ребро через wrap → успех без hang
+  (закрывает риск №2 tester'а).
+- `wrapWithAllNotNullParallelFksDefersEveryForwardEdgeWithoutHang` — все рёбра NOT NULL + wrap:
+  оба параллельных прямых ребра отложены, обратное остаётся живым (порядок валиден).
+- Существующий `parallelNullableFkDoesNotDissolveRequiredCycle` усилен (не ослаблен): обёрнут
+  в `assertTimeoutPreemptively(10s)` (на старом коде этот сценарий — hang, а не исключение);
+  добавлены ассерты: сообщение содержит живые constraint'ы и НЕ содержит уже отложенный FK.
+  Имена constraint'ов приведены к общему билдеру `parallelPairCycle(...)`
+  (`fk_par_a_b_opt` < `fk_par_a_b_req` по FK_ORDER — nullable именно min).
+
+### ПРОВЕРЕНО (фактические прогоны, числа из XML `*/build/test-results/{test,integrationTest}/TEST-*.xml`)
+
+| Команда | Результат |
+|---|---|
+| `gradlew.bat :kwombo-core:compileJava --no-daemon` (после правок) | BUILD SUCCESSFUL |
+| `gradlew.bat :kwombo-core:test --no-daemon --tests "...core.graph.*"` | BUILD SUCCESSFUL (37 графовых тестов) |
+| `gradlew.bat build --no-daemon --rerun-tasks` | BUILD SUCCESSFUL in 30s; **158 unit, 0 failures, 0 errors, 0 skipped** (было 155) |
+| `gradlew.bat integrationTest --no-daemon --rerun-tasks` (первый) | FAILED — Docker Desktop не был запущен (окружение, не код); запущен Docker Desktop 29.8.2 |
+| `gradlew.bat integrationTest --no-daemon` (после старта Docker) | BUILD SUCCESSFUL; **29 IT, 0 failures, 0 errors, 0 skipped** (регрессия IT-2: 7 + 12 + 10) |
+
+Итого **187 тестов, 0 failures** (было 184 → +3). Ни один тест не отключён и не ослаблен.

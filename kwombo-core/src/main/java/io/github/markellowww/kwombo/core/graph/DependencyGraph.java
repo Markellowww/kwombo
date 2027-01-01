@@ -81,10 +81,11 @@ public final class DependencyGraph {
     }
 
     /**
-     * All dependency cycles of the schema, including self-references (a one-table cycle).
-     * Each cycle is a table path in traversal order; the closing edge back to the first
-     * table is implied. Cycles are canonicalized (smallest table first) and deduplicated;
-     * the returned list is sorted for determinism.
+     * Dependency cycles found by DFS back-edges, including self-references (a one-table
+     * cycle); not necessarily all elementary cycles of the graph — some may be missed
+     * depending on the traversal forest. Each cycle is a table path in traversal order;
+     * the closing edge back to the first table is implied. Cycles are canonicalized
+     * (smallest table first) and deduplicated; the returned list is sorted for determinism.
      */
     public List<List<TableRef>> findCycles() {
         Set<TableRef> white = new TreeSet<>(TABLE_ORDER);
@@ -215,9 +216,16 @@ public final class DependencyGraph {
             if (cycle == null) {
                 break;
             }
-            ForeignKeyMeta toDefer = chooseBreakingEdge(cycle, policy);
+            ForeignKeyMeta toDefer = chooseBreakingEdge(cycle, policy, removed);
             deferred.add(toDefer);
-            removed.add(toDefer);
+            // Progress guarantee: cycleEdges only returns live edges, so every iteration
+            // removes a new one (at most |E| iterations). Fail fast instead of hanging
+            // if this invariant is ever violated.
+            if (!removed.add(toDefer)) {
+                throw new IllegalStateException("Cycle breaking made no progress: FK '"
+                        + toDefer.constraintName() + "' on " + qualified(toDefer.sourceTable())
+                        + " was already removed");
+            }
             cycleMembers.addAll(cycle);
             roots.add(toDefer.targetTable());
         }
@@ -304,12 +312,14 @@ public final class DependencyGraph {
     }
 
     /**
-     * Picks the edge to defer: the first nullable edge of the cycle in deterministic
-     * (path) order; with no nullable edge — the first edge, but only when the policy
-     * opts into a deferred transaction. Otherwise the cycle is unresolvable.
+     * Picks the edge to defer: the first nullable LIVE edge of the cycle in deterministic
+     * (path) order; with no nullable edge — the first live edge, but only when the policy
+     * opts into a deferred transaction. Otherwise the cycle is unresolvable. Already
+     * removed edges are not candidates: returning one would make no progress in phase 2.
      */
-    private ForeignKeyMeta chooseBreakingEdge(List<TableRef> cycle, GenerationPolicy policy) {
-        List<ForeignKeyMeta> edges = cycleEdges(cycle);
+    private ForeignKeyMeta chooseBreakingEdge(List<TableRef> cycle, GenerationPolicy policy,
+                                              Set<ForeignKeyMeta> removed) {
+        List<ForeignKeyMeta> edges = cycleEdges(cycle, removed);
         ForeignKeyMeta firstNullable = null;
         for (ForeignKeyMeta fk : edges) {
             if (fk.isNullable(schema.get(fk.sourceTable()))) {
@@ -329,17 +339,23 @@ public final class DependencyGraph {
                 + ". Make at least one FK column nullable or enable wrapInDeferredTransaction.");
     }
 
-    /** Edges of the cycle path in traversal order, including the closing edge (sorted per hop). */
-    private List<ForeignKeyMeta> cycleEdges(List<TableRef> cycle) {
+    /**
+     * Live edges of the cycle path in traversal order, including the closing edge
+     * (smallest per FK_ORDER among the non-removed parallel edges of each hop).
+     * With parallel FKs between the same pair of tables the removed filter guarantees
+     * each call returns a fresh candidate; a hop with no live edge is a bug (the cycle
+     * was found ignoring removed edges).
+     */
+    private List<ForeignKeyMeta> cycleEdges(List<TableRef> cycle, Set<ForeignKeyMeta> removed) {
         List<ForeignKeyMeta> edges = new ArrayList<>();
         for (int i = 0; i < cycle.size(); i++) {
             TableRef from = cycle.get(i);
             TableRef to = cycle.get((i + 1) % cycle.size());
             edges.add(outgoingFks.get(from).stream()
-                    .filter(fk -> fk.targetTable().equals(to))
+                    .filter(fk -> fk.targetTable().equals(to) && !removed.contains(fk))
                     .min(FK_ORDER)
                     .orElseThrow(() -> new IllegalStateException(
-                            "No FK edge from " + qualified(from) + " to " + qualified(to) + " in cycle")));
+                            "No live FK edge from " + qualified(from) + " to " + qualified(to) + " in cycle")));
         }
         return edges;
     }
