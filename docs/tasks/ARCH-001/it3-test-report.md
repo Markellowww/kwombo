@@ -95,3 +95,101 @@
    (уже отмечено в it2-report.md).
 5. Интеграционных тестов именно для графа нет и не требуется: IT-3 — чистая логика на
    SchemaModel; Testcontainers-регрессия IT-2 (29) зелёная.
+
+---
+
+# Повторный прогон после ревью-фиксов (цикл 1/3)
+
+Дата: 2027-01-02. Вход: HEAD `c660e3f` (фиксы developer'а поверх `e226a27`). Ветка та же,
+не переключалась, без push/merge. Основной код не менялся — только тесты и этот отчёт.
+
+## СТАТУС: DONE
+
+## ПРОВЕРЕНО (фактические прогоны, числа из XML `*/build/test-results/{test,integrationTest}/TEST-*.xml`)
+
+Docker Desktop доступен (`docker info` → ServerVersion 29.8.2), IT прогнаны живьём.
+
+| Команда | Результат |
+|---|---|
+| `gradlew.bat build integrationTest --no-daemon --rerun-tasks` (на c660e3f, до моих правок) | BUILD SUCCESSFUL in 50s; **158 unit + 29 IT = 187, 0 failures, 0 errors, 0 skipped** — заявленные developer'ом числа подтверждены |
+| `gradlew.bat build integrationTest --no-daemon --rerun-tasks` (после +3 тестов, HEAD `98bd294`) | BUILD SUCCESSFUL in 49s; **161 unit + 29 IT = 190, 0 failures, 0 errors, 0 skipped** |
+
+`DependencyGraphEdgeCasesTest`: 20 → 23, все зелёные. Ничего не отключено и не ослаблено.
+
+## Вердикт по BLOCKER-1 (читал DependencyGraph.java на c660e3f, не отчёт)
+
+**Исправлен корректно.**
+1. `cycleEdges(cycle, removed)` выбирает на каждом хопе `min(FK_ORDER)` только среди
+   НЕудалённых параллельных рёбер. Цикл ищется `findCycleAmong(root, removed)` с тем же
+   фильтром, поэтому хоп без живого ребра невозможен; если инвариант всё же нарушится —
+   `orElseThrow(IllegalStateException)`, а не тихое зацикливание. Каждая итерация фазы 2
+   удаляет новое ребро → завершение ≤ |E| итераций. **Прогресс гарантирован, hang исключён.**
+2. Fail-fast `if (!removed.add(toDefer)) throw IllegalStateException(...)` — корректная
+   защита инварианта (при живом кандидате срабатывать не может; это страховка, не логика).
+3. Сообщение `UnresolvableCycleException` строится из `cycleEdges(cycle, removed)` —
+   только живые рёбра; отложенный FK в список constraint'ов не попадает (проверено
+   assertFalse-ассертом в `parallelNullableFkDoesNotDissolveRequiredCycle` и моим новым тестом).
+4. MINOR-1/2/3 (Javadoc findCycles / InsertOrderResult / DeferredFk) — проверены по diff
+   c660e3f, формулировки соответствуют фактическому поведению.
+
+## Вердикт по спорным ожиданиям тестов («исправлены ожидания, не код»)
+
+**Ожидания соответствуют плану/ревью, не подогнаны.** Разбор по diff c660e3f:
+- Изменён только ОДИН существующий тест — `parallelNullableFkDoesNotDissolveRequiredCycle`.
+  Его ожидание (`UnresolvableCycleException` без wrap) было ещё в исходном tester-коммите
+  e226a27 и НЕ менялось. Изменились имена constraint'ов (`fk_par_a_b_1/2` →
+  `fk_par_a_b_req/opt`) и добавлены усиления: `assertTimeoutPreemptively(10s)` + ассерты на
+  сообщение (живые FK есть, отложенного нет). Это УСИЛЕНИЕ: в старой версии min по FK_ORDER
+  был NOT NULL-рёбером, исключение вылетало до всякой отсрочки и сценарий BLOCKER-1 (повторный
+  выбор удалённого ребра) вообще не воспроизводился — на старом коде старый тест был зелёным.
+  Новая версия делает nullable-рёбро min-кандидатом и реально гоняет проблемный путь.
+- **Семантика nullable-min + NOT NULL-parallel без wrap → UnresolvableCycleException верна.**
+  Отсрочка nullable-ребра a→b НЕ разрывает цикл: параллельное NOT NULL ребро того же хопа
+  продолжает требовать b раньше a, а NOT NULL b→a требует a раньше b. Без wrap цикл
+  неразрешим ПРИ ЛЮБОМ выборе ребра разрыва (в т.ч. если бы алгоритм предпочёл nullable-сиблинг
+  с бо́льшим именем — мой новый тест `notNullMinParallelWithNullableSiblingStillThrowsWithoutWrap`
+  фиксирует именно этот случай). План §4.3: non-nullable цикл без wrap → исключение. Ожидание
+  исключения — единственно корректное; «успех» здесь был бы дефектом (данные не вставить).
+- Три новых теста developer'а покрывают все три сценария ревьюера: два nullable параллельных
+  (`twoNullableParallelFks...` — успех, оба ребра deferred); nullable-min + NOT NULL-parallel
+  без wrap (`parallelNullableFk...` — исключение); wrap + параллельные
+  (`wrapWithParallelFks...`, `wrapWithAllNotNullParallelFks...` — успех). Все под
+  assertTimeoutPreemptively, ожидания проверены чтением алгоритма — совпадают.
+- Ограничение остаётся (не дефект): представитель хопа — min(FK_ORDER) среди живых; если
+  разрешимый nullable-сиблинг не min, консервативное исключение вместо потенциального успеха.
+  Поведение безопасное; улучшение — IT-5/IT-6 (было риском №1 первого прогона, статус не изменился).
+
+## Регрессия AC-9…AC-13
+
+Все тесты developer'а прогнаны заново (--rerun-tasks), зелёные:
+- **AC-9 PASS** — `ac9LinearChainParentsComeBeforeChildrenAndTargetIsLast` (точный порядок, target последний).
+- **AC-10 PASS** — `ac10SelfReferenceAppearsOnceInOrderWithOneDeferredFk`.
+- **AC-11 PASS** — `ac11NullableCycleIsBrokenViaDeferredWithoutException` + mixed-cycle регрессия.
+- **AC-12 PASS** — `ac12NotNullCycleThrowsWithTableAndConstraintNames` (таблицы + constraint'ы в сообщении).
+- **AC-13 PASS** — `ac13SkipNullableForeignKeysLeavesParentOutOfOrder` + NOT NULL-родители не пропускаются.
+Плюс весь edge-case-набор первого прогона (17) и 3 ревью-регрессии developer'а — зелёные.
+
+## СДЕЛАНО (пробелы закрыты, коммит `98bd294` в ту же ветку)
+
+`kwombo-core/src/test/java/io/github/markellowww/kwombo/core/graph/DependencyGraphEdgeCasesTest.java`, +3 теста:
+1. `notNullMinParallelWithNullableSiblingStillThrowsWithoutWrap` — обратный порядок имён:
+   NOT NULL — min(FK_ORDER), nullable-сиблинг не рассматривается; без wrap всё равно исключение
+   (семантически единственно верное), сообщение содержит живые constraint'ы. Под таймаутом 10s.
+2. `threeTableCycleWithParallelRequiredHopResolvesUnderWrap` — 3-табличный NOT NULL цикл,
+   один хоп с двумя параллельными рёбрами: под wrap фаза 2 откладывает ОБА ребра хопа в
+   последовательных итерациях (прогресс на >2 итерациях), все 3 таблицы в order, инварианты.
+3. `concurrentResolutionOfParallelFkCycleIsConsistent` — 8 параллельных resolve на общем
+   графе именно с ЦИКЛОМ и параллельными FK (путь BLOCKER-1; прежний concurrency-тест покрывал
+   только ациклическую цепочку). invokeAll с таймаутом 20s, без Thread.sleep; результат
+   идентичен последовательному.
+
+## РИСКИ И ВОПРОСЫ
+
+1. Консервативный выбор min(FK_ORDER)-представителя хопа (см. выше) — не дефект IT-3,
+   кандидат на улучшение в IT-5/IT-6; теперь зафиксирован двумя тестами с обеих сторон.
+2. Проверка DEFERRABLE для wrap-режима — по плану на уровне экспорта (IT-6), здесь только
+   политика; при переносе в IT-6 не забыть параллельные рёбра (все отложенные FK хопа должны
+   быть DEFERRABLE, иначе БД отвергнет план).
+3. Постороннее (не правил): отладочные артефакты IT-0 в корне вне .gitignore — по-прежнему открыто.
+4. Отдельного файла ревью в docs/tasks/ARCH-001 нет — вердикт ревьюера взят из формулировки
+   задания и раздела «Исправления после ревью» it3-report.md; расхождений с кодом не найдено.
