@@ -87,3 +87,26 @@ SimpleCheckParserTest, UniquenessTrackerTest, GenerationTestSupport.
 (5 классов), правки GenerationContext/CheckGrammar; падающий тест
 `integerCheckRangeIsIntersectedWithTypeBounds`. Данная сессия: фикс семантики,
 +6 тестов, полная сборка и интеграционная регрессия зелёные, всё закоммичено.
+
+## Исправления после tester (цикл 1/3)
+
+Оба дефекта исправлены в `kwombo-core/.../core/generation/ByTypeGenerators.java`;
+красные регрессионные тесты tester (`ByTypeGeneratorsEdgeCasesTest`) не менялись.
+
+- **D1 — booleanValue, CHECK-диапазон**: `canBeTrue` смотрел только на `max`,
+  `canBeFalse` только на `min`, поэтому BOOLEAN + CHECK `[2,3]` генерировал случайный
+  boolean вместо fail-fast. Теперь значение допустимо, только если лежит в `[min,max]`
+  (true=1, false=0): `canBeTrue = (min==null || min<=1) && (max==null || max>=1)`,
+  `canBeFalse = (min==null || min<=0) && (max==null || max>=0)`; оба false →
+  IllegalStateException «CHECK range excludes both boolean values».
+  Тест: `booleanRangeExcludingBothValuesFailsFast`.
+- **D2 — floatingValue, boxed-тип FLOAT/REAL**: тернарник `double : float` по JLS 15.25
+  продвигался к double, и FLOAT/REAL упаковывались в Double. Заменён на if/else:
+  DOUBLE → `Double`, FLOAT/REAL → `Float`.
+  Тест: `doubleFloatAndRealDispatchToTheirJavaTypes`.
+
+Проверки (фактические):
+- `gradlew.bat :kwombo-core:test --tests "...ByTypeGeneratorsEdgeCasesTest" --no-daemon` — BUILD SUCCESSFUL.
+- `gradlew.bat build integrationTest --no-daemon --rerun-tasks` — BUILD SUCCESSFUL (54 tasks).
+- По JUnit XML: unit **299 tests, 0 failures, 0 errors, 0 skipped** (35 suite-файлов);
+  integration **29 tests, 0 failures, 0 errors, 0 skipped** (3 suite-файла).

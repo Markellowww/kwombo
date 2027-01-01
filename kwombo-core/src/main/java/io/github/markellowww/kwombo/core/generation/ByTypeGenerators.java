@@ -225,7 +225,12 @@ public final class ByTypeGenerators {
 
     private static Object floatingValue(ColumnMeta column, Random random, CheckRange checkRange) {
         BigDecimal decimal = decimalValue(withScale(column, 4), random, checkRange);
-        return column.sqlType() == JDBCType.DOUBLE ? decimal.doubleValue() : decimal.floatValue();
+        // if/else instead of a ternary: a double:float ternary is promoted to double
+        // by JLS 15.25, boxing FLOAT/REAL results as Double instead of Float.
+        if (column.sqlType() == JDBCType.DOUBLE) {
+            return decimal.doubleValue();
+        }
+        return decimal.floatValue();
     }
 
     private static ColumnMeta withScale(ColumnMeta column, int scale) {
@@ -252,9 +257,12 @@ public final class ByTypeGenerators {
             return truthy(picked);
         }
         if (checkRange instanceof CheckRange.Range range) {
-            // BIT(1) mapped to BOOLEAN with numeric bounds 0/1
-            boolean canBeTrue = range.max() == null || range.max().compareTo(BigDecimal.ONE) >= 0;
-            boolean canBeFalse = range.min() == null || range.min().compareTo(BigDecimal.ZERO) <= 0;
+            // BIT(1) mapped to BOOLEAN with numeric bounds 0/1; a value is allowed
+            // only if it lies inside [min, max] (true=1, false=0).
+            boolean canBeTrue = (range.min() == null || range.min().compareTo(BigDecimal.ONE) <= 0)
+                    && (range.max() == null || range.max().compareTo(BigDecimal.ONE) >= 0);
+            boolean canBeFalse = (range.min() == null || range.min().compareTo(BigDecimal.ZERO) <= 0)
+                    && (range.max() == null || range.max().compareTo(BigDecimal.ZERO) >= 0);
             if (canBeTrue && !canBeFalse) {
                 return true;
             }
