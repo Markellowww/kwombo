@@ -22,6 +22,7 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -438,6 +439,60 @@ class DependencyGraphEdgeCasesTest {
         assertTopologicalAndComplete(schema, result);
     }
 
+    /**
+     * NOT NULL edge sorts FIRST by FK_ORDER, nullable parallel sibling sorts second.
+     * Without wrap the cycle is unresolvable no matter which edge is deferred: the
+     * NOT NULL parallel edge of the same hop keeps the cycle alive even if the nullable
+     * sibling were deferred. An exception (not a hang, not a bogus success) is the only
+     * correct outcome — mirrors {@code parallelNullableFkDoesNotDissolveRequiredCycle}
+     * with the opposite naming order.
+     */
+    @Test
+    void notNullMinParallelWithNullableSiblingStillThrowsWithoutWrap() {
+        TableRef a = SchemaFixtures.ref("par_a");
+        TableRef b = SchemaFixtures.ref("par_b");
+        SchemaFixtures.TableBuilder aTable = plainTable("par_a");
+        withFkColumn(aTable, "b_req_id", false, "fk_par_a_b_1req", b);
+        withFkColumn(aTable, "b_opt_id", true, "fk_par_a_b_2opt", b);
+        SchemaModel schema = SchemaFixtures.assemble(aTable,
+                withFkColumn(plainTable("par_b"), "a_id", false, "fk_par_b_a", a));
+
+        DependencyGraph graph = DependencyGraph.from(schema);
+        UnresolvableCycleException e = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> assertThrows(UnresolvableCycleException.class,
+                        () -> graph.resolveInsertOrder(a, DEFAULTS)));
+        assertTrue(e.getMessage().contains("fk_par_a_b_1req"), e.getMessage());
+        assertTrue(e.getMessage().contains("fk_par_b_a"), e.getMessage());
+    }
+
+    /**
+     * Three-table NOT NULL cycle where one hop has TWO parallel required edges:
+     * under wrap the phase-2 loop must defer both edges of that hop in successive
+     * iterations (fresh live candidate each time) and keep all three tables in order.
+     */
+    @Test
+    void threeTableCycleWithParallelRequiredHopResolvesUnderWrap() {
+        TableRef a = SchemaFixtures.ref("t_a");
+        TableRef b = SchemaFixtures.ref("t_b");
+        TableRef c = SchemaFixtures.ref("t_c");
+        SchemaFixtures.TableBuilder aTable = plainTable("t_a");
+        withFkColumn(aTable, "b1_id", false, "fk3_a_b1", b);
+        withFkColumn(aTable, "b2_id", false, "fk3_a_b2", b);
+        SchemaModel schema = SchemaFixtures.assemble(aTable,
+                withFkColumn(plainTable("t_b"), "c_id", false, "fk3_b_c", c),
+                withFkColumn(plainTable("t_c"), "a_id", false, "fk3_c_a", a));
+
+        InsertOrderResult result = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> DependencyGraph.from(schema).resolveInsertOrder(a, WRAP));
+
+        assertEquals(3, result.order().size(), "no cycle member may be lost");
+        Set<String> deferredNames = result.deferred().stream()
+                .map(d -> d.fk().constraintName()).collect(Collectors.toSet());
+        assertEquals(Set.of("fk3_a_b1", "fk3_a_b2"), deferredNames,
+                "both parallel edges of the broken hop must be deferred");
+        assertTopologicalAndComplete(schema, result);
+    }
+
     // ------------------------------------------------------------------
     // Null / empty contracts
     // ------------------------------------------------------------------
@@ -478,6 +533,34 @@ class DependencyGraphEdgeCasesTest {
             }
             for (Future<InsertOrderResult> future : pool.invokeAll(tasks)) {
                 assertEquals(expected, future.get(), "concurrent runs must match the sequential result");
+            }
+        } finally {
+            pool.shutdownNow();
+        }
+    }
+
+    /**
+     * The BLOCKER-1 multi-iteration cycle-breaking path (parallel FKs, deferred/removed
+     * sets mutated per resolve call) must also be safe under concurrent resolve on one
+     * shared graph: the cyclic case was previously only exercised single-threaded.
+     */
+    @Test
+    void concurrentResolutionOfParallelFkCycleIsConsistent() throws Exception {
+        SchemaModel schema = parallelPairCycle(true, true, false);
+        DependencyGraph graph = DependencyGraph.from(schema);
+        TableRef target = SchemaFixtures.ref("par_a");
+        InsertOrderResult expected = assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> graph.resolveInsertOrder(target, DEFAULTS));
+
+        ExecutorService pool = Executors.newFixedThreadPool(4);
+        try {
+            List<Callable<InsertOrderResult>> tasks = new ArrayList<>();
+            for (int i = 0; i < 8; i++) {
+                tasks.add(() -> graph.resolveInsertOrder(target, DEFAULTS));
+            }
+            for (Future<InsertOrderResult> future : pool.invokeAll(tasks, 20, TimeUnit.SECONDS)) {
+                assertFalse(future.isCancelled(), "concurrent resolve must not hang on the cyclic path");
+                assertEquals(expected, future.get(), "concurrent cyclic runs must match the sequential result");
             }
         } finally {
             pool.shutdownNow();
