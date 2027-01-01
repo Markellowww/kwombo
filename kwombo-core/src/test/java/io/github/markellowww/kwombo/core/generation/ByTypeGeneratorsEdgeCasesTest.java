@@ -153,6 +153,62 @@ class ByTypeGeneratorsEdgeCasesTest {
         assertInstanceOf(Boolean.class, ByTypeGenerators.generate(bit, context(39L), null));
     }
 
+    // D1 boundary regression: each bound must be checked from BOTH sides.
+
+    @Test
+    void booleanSingletonRangeZeroYieldsOnlyFalse() {
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = new CheckRange.Range(BigDecimal.ZERO, BigDecimal.ZERO);
+        GenerationContext ctx = context(47L);
+        for (int i = 0; i < 20; i++) {
+            assertEquals(Boolean.FALSE, ByTypeGenerators.generate(flag, ctx, range));
+        }
+    }
+
+    @Test
+    void booleanSingletonRangeOneYieldsOnlyTrue() {
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = new CheckRange.Range(BigDecimal.ONE, BigDecimal.ONE);
+        GenerationContext ctx = context(48L);
+        for (int i = 0; i < 20; i++) {
+            assertEquals(Boolean.TRUE, ByTypeGenerators.generate(flag, ctx, range));
+        }
+    }
+
+    @Test
+    void booleanRangeZeroToOneAllowsBothValues() {
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = new CheckRange.Range(BigDecimal.ZERO, BigDecimal.ONE);
+        GenerationContext ctx = context(49L);
+        Set<Object> seen = new HashSet<>();
+        for (int i = 0; i < 100; i++) {
+            seen.add(ByTypeGenerators.generate(flag, ctx, range));
+        }
+        assertEquals(Set.of(Boolean.TRUE, Boolean.FALSE), seen,
+                "[0,1] must keep both boolean values reachable");
+    }
+
+    @Test
+    void booleanRangeEntirelyNegativeExcludesBothValuesFailsFast() {
+        // [-5,-1] contains neither 0 (false) nor 1 (true): both bounds must be
+        // checked from both sides, so this is ISE — mirroring the [2,3] case of D1.
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = new CheckRange.Range(BigDecimal.valueOf(-5), BigDecimal.valueOf(-1));
+        assertThrows(IllegalStateException.class,
+                () -> ByTypeGenerators.generate(flag, context(50L), range));
+    }
+
+    @Test
+    void booleanRangeNegativeToZeroYieldsOnlyFalse() {
+        // [-5,0] contains 0 but not 1 -> false only (false-only via a negative min).
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = new CheckRange.Range(BigDecimal.valueOf(-5), BigDecimal.ZERO);
+        GenerationContext ctx = context(51L);
+        for (int i = 0; i < 20; i++) {
+            assertEquals(Boolean.FALSE, ByTypeGenerators.generate(flag, ctx, range));
+        }
+    }
+
     // ------------------------------------------------------------------
     // singleton IN lists across types
     // ------------------------------------------------------------------

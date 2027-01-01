@@ -1,8 +1,54 @@
 # ARCH-001 / IT-4 — отчёт tester (generation)
 
-Ветка: `feature/ARCH-001-it4-generation` (базовый HEAD c869728). Дата: 2027-01-02.
+Ветка: `feature/ARCH-001-it4-generation`. Дата: 2027-01-02.
 
-СТАТУС: **NEEDS_FIX** — 2 дефекта основного кода (`ByTypeGenerators`), тесты-регрессии добавлены и падают.
+СТАТУС: **DONE** — повторный прогон после фиксов D1/D2 (HEAD cd8f710) зелёный, оба дефекта закрыты.
+Первичный прогон (HEAD c869728) был NEEDS_FIX — детали ниже сохранены для истории.
+
+## Повторный прогон после фиксов D1/D2 (цикл 1/3, HEAD cd8f710)
+
+### ПРОВЕРЕНО
+
+`gradlew.bat build integrationTest --no-daemon --rerun-tasks` — **BUILD SUCCESSFUL in 46s**,
+54 tasks executed. Фактические числа по JUnit XML (агрегация всех модулей):
+- **unit: 304 tests / 0 failures / 0 errors / 0 skipped** (35 файлов; 299 прежних + 5 новых граничных D1);
+- **IT: 29 / 0 / 0 / 0** (3 файла, Testcontainers PG) — заявление developer подтверждено с учётом +5.
+
+### Вердикт D1 — FIXED (проверено кодом и тестами)
+
+`ByTypeGenerators.booleanValue` теперь проверяет ОБЕ границы для каждого значения:
+`canBeTrue = (min==null || min<=1) && (max==null || max>=1)`, симметрично `canBeFalse` для 0.
+Граничные случаи (все зелёные, `ByTypeGeneratorsEdgeCasesTest`, +5 новых тестов):
+- `[0,0]` → только false (`booleanSingletonRangeZeroYieldsOnlyFalse`, ×20);
+- `[1,1]` → только true (`booleanSingletonRangeOneYieldsOnlyTrue`, ×20);
+- `[0,1]` → оба значения достижимы (`booleanRangeZeroToOneAllowsBothValues`, ×100);
+- `[2,3]` → ISE (`booleanRangeExcludingBothValuesFailsFast` — прежний красный тест, теперь зелёный);
+- `[-5,-1]` → **ISE, а не «только false»** (`booleanRangeEntirelyNegativeExcludesBothValuesFailsFast`).
+  Отклонение от формулировки поручения обосновано: диапазон не содержит ни 0, ни 1, генерация любого
+  boolean нарушила бы CHECK; ISE — семантика, заявленная в самом коде («excludes both boolean values»).
+  «Только false» корректно для `[-5,0]` — покрыто отдельным тестом `booleanRangeNegativeToZeroYieldsOnlyFalse`.
+
+### Вердикт D2 — FIXED (проверено кодом и тестами)
+
+`ByTypeGenerators.floatingValue`: тернарник заменён на if/else с раздельными return —
+f2d-продвижение (JLS 15.25) устранено. `doubleFloatAndRealDispatchToTheirJavaTypes` (прежний красный)
+зелёный: DOUBLE → `Double`, FLOAT → `Float`, **REAL → `Float`** (все три проверены в одном тесте).
+
+### Регрессия AC-14…AC-18 — PASS
+
+Все 55 тестов первичного прогона + прежние сюиты зелёные без изменений тестов:
+ByTypeGeneratorsTest 21 ✓, ByTypeGeneratorsEdgeCasesTest 23 ✓ (18+5), GeneratorRegistryTest 18 ✓,
+GeneratorRegistryEdgeCasesTest 13 ✓ (включая 4 параллельных прогона, UNIQUE-исчерпание, null-аргументы),
+HeuristicGeneratorsTest 15 ✓, SimpleCheckParserTest 31 ✓, UniquenessTrackerTest 9 ✓,
+CheckGrammarTest 11 ✓, CheckColumnAttributionTest (IT) 18 ✓. Фикс-коммит cd8f710 менял только
+`ByTypeGenerators.java` (+ отчёт developer) — тесты не подгонялись под фикс.
+
+Риски из первичного прогона (precision вне дефолтного домена, вырожденный односторонний decimal CHECK,
+WARN без захвата лога, date-литералы в парсере) остаются рекомендациями на IT-5/6/8 — не блокеры IT-4.
+
+---
+
+## Первичный прогон (HEAD c869728) — история, NEEDS_FIX (закрыт)
 
 ## СДЕЛАНО
 
