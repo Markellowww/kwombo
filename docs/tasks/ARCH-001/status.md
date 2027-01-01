@@ -10,7 +10,7 @@
 | reviewer / security | DONE (APPROVED) | Цикл 1/3: B-1 exec-бит исправлен. Цикл 2/3: фикс CI (testcontainers 1.21.4 + slf4j binding), reviewer APPROVED повторно |
 | documenter / github-devops (draft PR) | DONE | Draft PR #1: https://github.com/Markellowww/kwombo/pull/1 (base main). Дефолтная ветка main. Remote обновлён на kwombo. CI: unit PASS, integration PASS |
 
-**Что дальше:** IT-2 завершена по конвейеру: developer (7cb5aab) → tester (4413b02) → reviewer NEEDS_FIX (F1/F2 major, F3–F5 minor) → developer фиксы (edf057c) → tester повтор (b1601f8, a048314; 146 тестов, 0 failures, AC-5…AC-8 PASS) → reviewer APPROVED. Ветка feature/ARCH-001-it2-introspection готова к push + draft PR (разрешено человеком; merge — только человек).
+**Что дальше:** IT-2 смержен (PR #3, e8b4462), knowledge в main (5e01458, CI зелёный). IT-3 завершена по конвейеру: developer (d46fd14) → tester (e226a27) → reviewer NEEDS_FIX (BLOCKER-1: hang на параллельных FK в цикле) → developer фикс (c660e3f) → tester повтор (98bd294, f731111; 190 тестов, 0 failures, AC-9…AC-13 PASS) → reviewer APPROVED. Ветка feature/ARCH-001-it3-graph → push + draft PR (разрешено; merge — только человек).
 
 ## Заметки для следующих итераций
 - IT-2: инвариант FK (непустые sourceColumns, равенство длин source/target) — решением архитектора (minor ревью IT-1).
