@@ -50,12 +50,16 @@ public final class CheckGrammar {
      * {@code \(?} in each branch would backtrack and silently drop a stray closing paren.
      * No possessive quantifiers: a possessive trailing space in the type name would
      * swallow the separator before {@code AND} and break BETWEEN matching.
+     *
+     * <p>String bodies accept SQL-escaped quotes ({@code 'O''Brien'}): a quote closes
+     * the literal only when NOT doubled — {@code '(?:[^']|'')*'} would greedily stop
+     * at the first quote of an escaped pair and truncate the value.
      */
     public static final String LITERAL_ELEMENT =
             "(?:\\(-?\\d+(?:\\.\\d+)?\\)" + CAST
                     + "|-?\\d+(?:\\.\\d+)?" + CAST
-                    + "|\\('[^']*'\\)" + CAST
-                    + "|'[^']*'" + CAST + ")";
+                    + "|\\('(?:[^']|'')*'\\)" + CAST
+                    + "|'(?:[^']|'')*'" + CAST + ")";
 
     /** Capturing variant of {@link #LITERAL_ELEMENT} for value extraction. */
     public static final String CAPTURED_LITERAL = "(" + LITERAL_ELEMENT + ")";
