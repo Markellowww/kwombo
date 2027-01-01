@@ -185,4 +185,53 @@ class SimpleCheckParserTest {
     void disjointInListsThrow() {
         assertConflicting("status IN ('NEW','DONE') AND status IN ('ARCHIVED')");
     }
+
+    // ------------------------------------------------------------------
+    // edge cases (tester, IT-4): singleton / duplicate IN elements, conjunctions
+    // ------------------------------------------------------------------
+
+    @Test
+    void singletonInListIsRecognized() {
+        assertEquals(List.of("NEW"), inList(SimpleCheckParser.parse("status IN ('NEW')")).values());
+        assertEquals(List.of(new BigDecimal("5")), inList(SimpleCheckParser.parse("qty IN (5)")).values());
+    }
+
+    @Test
+    void duplicateInElementsArePreservedAsWritten() {
+        // the parser reports the literal list verbatim; dedup is not its contract
+        assertEquals(List.of("NEW", "NEW", "DONE"),
+                inList(SimpleCheckParser.parse("status IN ('NEW','NEW','DONE')")).values());
+    }
+
+    @Test
+    void overlappingInConjunctionKeepsTheIntersection() {
+        assertEquals(List.of("DONE"),
+                inList(SimpleCheckParser.parse(
+                        "status IN ('NEW','DONE') AND status IN ('DONE','ARCHIVED')")).values());
+    }
+
+    @Test
+    void redundantSameColumnComparisonsAreIntersected() {
+        CheckRange.Range parsed = range(SimpleCheckParser.parse("age >= 10 AND age >= 30 AND age <= 60"));
+        assertBound("30", parsed.min());
+        assertBound("60", parsed.max());
+    }
+
+    @Test
+    void conjunctionWithOneUnrecognizedConjunctStaysUnparsed() {
+        // one bad conjunct taints the whole expression (no partial narrowing)
+        assertUnparsed("age >= 18 AND length(name) > 3");
+    }
+
+    @Test
+    void emptyExpressionIsNotRecognized() {
+        assertUnparsed("");
+        assertUnparsed("   ");
+    }
+
+    @Test
+    void commaInsideStringLiteralDoesNotSplitTheInList() {
+        assertEquals(List.of("a,b", "c"),
+                inList(SimpleCheckParser.parse("tag IN ('a,b','c')")).values());
+    }
 }

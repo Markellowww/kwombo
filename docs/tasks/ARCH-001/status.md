@@ -12,6 +12,8 @@
 
 **Что дальше:** IT-2 смержен (PR #3, e8b4462), knowledge в main (5e01458, CI зелёный). IT-3 завершена по конвейеру: developer (d46fd14) → tester (e226a27) → reviewer NEEDS_FIX (BLOCKER-1: hang на параллельных FK в цикле) → developer фикс (c660e3f) → tester повтор (98bd294, f731111; 190 тестов, 0 failures, AC-9…AC-13 PASS) → reviewer APPROVED. Ветка feature/ARCH-001-it3-graph → push + draft PR (разрешено; merge — только человек).
 
+**IT-4 (generation), ветка feature/ARCH-001-it4-generation:** developer DONE (b833d2f + c869728; 244 unit + 29 IT зелёные, подтверждено tester). tester **NEEDS_FIX** (docs/tasks/ARCH-001/it4-test-report.md): +55 тестов (299 unit), AC-14…AC-18 PASS по существу; 2 дефекта ByTypeGenerators — D1 booleanValue: CHECK-диапазон [2,3] не даёт ISE (строки 256–267), D2 floatingValue: FLOAT/REAL возвращают Double из-за f2d в тернарнике (строка 228, JLS 15.25). Красные регрессионные тесты: ByTypeGeneratorsEdgeCasesTest.booleanRangeExcludingBothValuesFailsFast / doubleFloatAndRealDispatchToTheirJavaTypes. IT 29/0 без регрессий. **Дальше: developer фиксит D1/D2 → повтор tester → reviewer.** Наблюдения developer'а (decimal-точка, precision) — приемлемо для IT-4, задокументировано для IT-5/6.
+
 ## Заметки для следующих итераций
 - IT-2: инвариант FK (непустые sourceColumns, равенство длин source/target) — решением архитектора (minor ревью IT-1).
 - IT-3/IT-5: детерминированный обход SchemaModel.tables (Map.copyOf не гарантирует порядок итерации) — важно для seed/AC-18.

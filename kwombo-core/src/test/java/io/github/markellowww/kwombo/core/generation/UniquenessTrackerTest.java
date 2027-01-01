@@ -69,4 +69,26 @@ class UniquenessTrackerTest {
     void attemptLimitIsTwenty() {
         org.junit.jupiter.api.Assertions.assertEquals(20, UniquenessTracker.MAX_ATTEMPTS);
     }
+
+    @Test
+    void nullArgumentsAreRejected() {
+        UniquenessTracker tracker = new UniquenessTracker();
+        org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
+                () -> tracker.isUnique(null, List.of("a")));
+        org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
+                () -> tracker.isUnique("uq", null));
+        org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
+                () -> tracker.register(null, List.of("a")));
+        org.junit.jupiter.api.Assertions.assertThrows(NullPointerException.class,
+                () -> tracker.register("uq", null));
+    }
+
+    @Test
+    void reRegisteringTheSameCombinationIsIdempotent() {
+        UniquenessTracker tracker = new UniquenessTracker();
+        tracker.register("uq", List.of("a"));
+        tracker.register("uq", List.of("a"));
+        assertFalse(tracker.isUnique("uq", List.of("a")));
+        assertTrue(tracker.isUnique("uq", List.of("b")));
+    }
 }
