@@ -1,8 +1,9 @@
-# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1, IT-2)
+# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1, IT-2, IT-3)
 
 Источники: `docs/tasks/ARCH-001/task.md` (решения человека 2026-12-30), `plan.md`,
 `it1-report.md` / `it1-test-report.md` (решения контракта модели, приняты тестировщиком),
 `it2-report.md` / `it2-test-report.md` (паттерны тестирования и логирования IT-2),
+`it3-report.md` / `it3-test-report.md` (фикстуры графа и таймауты IT-3),
 `build.gradle.kts`, `gradle/libs.versions.toml`, `.gitattributes`, `.github/workflows/build.yml`.
 
 ## Язык и код
@@ -42,6 +43,15 @@
   зависимостей нет. Фикстура обязана честно эмулировать семантику драйвера (LIKE-паттерны с
   escape, KEY_SEQ, счётчики вызовов) — иначе баги экранирования не воспроизводятся (lessons.md №10).
 - Unit — на чистых SchemaModel-фикстурах testkit; ArchUnit-правила пакетов core — с IT-7.
+- **Unit-тесты графа/планировщика — на `SchemaFixtures` (testkit, IT-3)**: готовые фикстуры
+  `linearChain()/selfReference()/nullableCycle()/requiredCycle()/mixedCycle()/nullableFkOutsideSchema()/requiredFkOutsideSchema()`
+  + билдеры `table()/column()/fk()/assemble()` для кастомных схем (зеркалирование incomingFks
+  как в introspector; имена совпадают с DDL песочницы). Без БД и новых зависимостей.
+- **Таймауты на цикл-тесты (IT-3, lessons №19)**: любой тест на сценарий потенциального hang
+  (разрыв циклов, параллельные FK) — только под `assertTimeoutPreemptively(Duration.ofSeconds(10))`;
+  concurrency-проверки — `invokeAll(tasks, 20, TimeUnit.SECONDS)`, без Thread.sleep.
+  Регрессионный тест обязан реально воспроизводить проблемный путь (фикстура подбирается так,
+  чтобы багованный код шёл именно по нему), иначе он зелёный и на баге.
 
 ## Git / Windows
 - **gradlew должен иметь exec-бит в индексе** (`100755`): при коммите с Windows — `git update-index --chmod=+x gradlew` (проверка `git ls-files -s gradlew`).

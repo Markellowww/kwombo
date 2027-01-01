@@ -8,9 +8,9 @@ JDBC metadata, строит граф FK-зависимостей и генери
 - GitHub: `Markellowww/kwombo` (корневой каталог локально — `dbfaker`).
 - Базовый пакет: `io.github.markellowww.kwombo`.
 - Одобренная архитектура: `docs/tasks/ARCH-001/plan.md` (вариант A: ядро одним модулем + отдельные диалекты/адаптеры).
-- Конвенции: [conventions.md](conventions.md). Уроки: [lessons.md](lessons.md) (IT-0…IT-2).
+- Конвенции: [conventions.md](conventions.md). Уроки: [lessons.md](lessons.md) (IT-0…IT-3).
 
-## Модули и зависимости (план §3.2; скелет — IT-0; model — IT-1; core.spi/core.introspection + dialect-postgres — IT-2)
+## Модули и зависимости (план §3.2; скелет — IT-0; model — IT-1; core.spi/core.introspection + dialect-postgres — IT-2; core.graph + generation-SPI — IT-3)
 
 | Модуль | Назначение | Разрешённые зависимости |
 |---|---|---|
@@ -43,17 +43,18 @@ JDBC-драйверы не транзитивны наружу (кроме cli f
 `parentRowStrategy` (ONE_SHARED / ONE_PER_CHILD), `wrapInDeferredTransaction`,
 `overrideColumn`, `seed` → `toSqlScript()` или `executeDirectly()` (`ExecutionResult`).
 
-`GenerationPolicy` — record в `core.spi` (+ `defaults()`), включает `randomSeed`.
+`GenerationPolicy` — record в `core.spi` (+ `defaults()`), включает `randomSeed` (nullable Long).
 SPI: `SqlDialect`, `CheckConstraintReader`, `ValueGenerator`, `SchemaIntrospector`, `InsertExecutor`.
 Реализовано в IT-2: `SqlDialect` (полный контракт §4.1; последние 4 метода — default, переопределяются
 диалектами в IT-6+), `CheckConstraintReader`; `SchemaIntrospector` живёт в `core.introspection`
-(интерфейс там же, не в spi). `GenerationPolicy`/`ValueGenerator`/`InsertExecutor` — ещё нет.
-Нерешаемый non-nullable цикл → `UnresolvableCycleException`.
+(интерфейс там же, не в spi). Реализовано в IT-3: `GenerationPolicy`, `ParentRowStrategy`,
+`ValueGenerator`, `GenerationContext`; `InsertExecutor` — ещё нет (IT-6).
+Нерешаемый non-nullable цикл → `UnresolvableCycleException` (реализовано в IT-3).
 
 CLI (после IT-12): `kwombo list | generate | interactive`; пароль только через
 `--password-env`/interactive-ввод, не через argv; exit codes 0/1/2/3.
 
-## Что реально есть на HEAD (после merge IT-2)
+## Что реально есть на HEAD (после merge IT-3)
 
 - **kwombo-model реализован (IT-1)**: 7 records в `kwombo-model/src/main/java/io/github/markellowww/kwombo/model/`,
   точно по Домен.md, immutable (`List.copyOf`/`Map.copyOf` в компактных конструкторах,
@@ -71,6 +72,31 @@ CLI (после IT-12): `kwombo list | generate | interactive`; пароль т�
   `GenericDialect` (INSTANCE, ANSI-литералы, quoting `"..."`, supports=false — только fallback,
   в META-INF/services НЕ зарегистрирован); `DialectRegistry` (ServiceLoader + конструктор с явным
   списком для тестов/embedded).
+- **core.spi дополнен (IT-3)**, там же:
+  `GenerationPolicy` — record ровно по §5.1 (`skipNullableForeignKeys`, `preferDefaultsOverGeneration`,
+  `wrapInDeferredTransaction`, `parentRowStrategy`, `columnOverrides Map<String,ValueGenerator>`,
+  `randomSeed Long` nullable; `defaults()` = false/false/false/ONE_SHARED/пустые overrides/null seed;
+  `Map.copyOf` + requireNonNull); `ParentRowStrategy` — enum ONE_SHARED / ONE_PER_CHILD;
+  `ValueGenerator` — `@FunctionalInterface generate(ColumnMeta, GenerationContext): Object`;
+  `GenerationContext` — минимальный контракт: `currentRowValues()` (детерминированный порядок — урок №7)
+  + `uniquenessTracker()`; вложенный интерфейс `UniquenessTracker` (`isUnique`/`register`), заглушка допустима,
+  реальная реализация и seed-aware random — IT-4.
+- **core.graph реализован (IT-3)**, `kwombo-core/src/main/java/.../core/graph/`:
+  `DependencyGraph` — `from(SchemaModel)`, `findCycles()` (DFS white/gray/black, циклы по обратным рёбрам,
+  не полный набор элементарных; self-ref = цикл из одной таблицы; канонизация + дедуп + сортировка),
+  `resolveInsertOrder(TableRef, GenerationPolicy)` — трёхфазный алгоритм:
+  (1) self-ref всегда deferred; skipNullableForeignKeys → nullable-ребро удаляется; FK вне схемы:
+  NOT NULL → IllegalStateException fail-fast (constraint + schema.table в сообщении), nullable → ребро
+  молча удаляется без deferred, независимо от skip;
+  (2) итеративный разрыв циклов: кандидат — min(FK_ORDER) среди ЖИВЫХ параллельных рёбер хопа
+  (`cycleEdges(cycle, removed)` фильтрует удалённые), первое nullable → deferred; без nullable →
+  `UnresolvableCycleException`, либо wrap=true → первое ребро deferred (DEFERRABLE-проверка — IT-6);
+  прогресс-инвариант `if (!removed.add(toDefer)) throw IllegalStateException` (BLOCKER-1, урок №17);
+  (3) post-order DFS по ациклическому остатку; отрезанные участники цикла досеиваются (нужны для UPDATE).
+  «target последний» — только для ациклического случая. Публичные компараторы `TABLE_ORDER`/`FK_ORDER`,
+  все обходы детерминированы (урок №7), `Map.copyOf` только для lookup.
+  `InsertOrderResult` — record (order, deferred), `List.copyOf`; `DeferredFk` — record (table=владелец FK, fk);
+  `UnresolvableCycleException` — RuntimeException, сообщение: таблицы + живые constraint-имена цикла + подсказка.
 - **core.introspection реализован (IT-2)**, `kwombo-core/src/main/java/.../core/introspection/`:
   `SchemaIntrospector` (интерфейс `introspect(Connection, String schemaName)`, null → `Connection.getSchema()`);
   `JdbcSchemaIntrospector` — getTables/getColumns с LIKE-экранированием (`getSearchStringEscape` +
@@ -86,18 +112,24 @@ CLI (после IT-12): `kwombo list | generate | interactive`; пароль т�
   `PostgresCheckConstraintReader` — `pg_constraint contype='c'` + `pg_get_constraintdef`,
   join pg_class и pg_namespace с фильтром схемы (§4.2, PreparedStatement); contype='n' не попадает.
   Регистрация SPI в `META-INF/services/io.github.markellowww.kwombo.core.spi.SqlDialect`.
-- Остальные модули (graph/generation/plan/export/api в core; mysql/oracle-диалекты, адаптеры, cli) —
+- Остальные модули (generation/plan/export/api в core; mysql/oracle-диалекты, адаптеры, cli) —
   Gradle-скелет: `package-info.java` + smoke unit-тест; бизнес-логики нет.
 - `kwombo-testkit`: `SandboxScripts` (`src/main/java/.../testkit/SandboxScripts.java`) — загрузка DDL с classpath;
   DDL-песочница `kwombo-testkit/src/main/resources/sandbox-{postgres,mysql,oracle}.sql`
   (11 таблиц, 44 колонки: составной FK, self-ref, циклы nullable/required, UNIQUE одиночный/составной, CHECK, identity, DEFAULT).
   Замыкающие FK циклов — через ALTER TABLE; у required-пары PG/Oracle — DEFERRABLE INITIALLY IMMEDIATE.
-- **Тесты на HEAD: 146 (117 unit + 29 integration), 0 failures** (финальный прогон тестировщика IT-2):
-  model 41, core 50 (`JdbcSchemaIntrospectorTest` 26 + `CheckColumnAttributionTest` 16 +
-  `DialectRegistryTest` 3 + `GenericDialectTest` 4 + smoke 1), dialect-postgres 6 unit (`PostgresDialectTest`),
+  **`SchemaFixtures` (IT-3)** — чистые SchemaModel-фикстуры без БД (только model):
+  `linearChain()`, `selfReference()`, `nullableCycle()`, `requiredCycle()`, `mixedCycle()` (a→b nullable,
+  b→a NOT NULL), `nullableFkOutsideSchema()`, `requiredFkOutsideSchema()`; билдеры
+  `table()/column()/fk()/assemble()` с зеркалированием incomingFks как в introspector;
+  имена таблиц/constraint'ов совпадают с DDL песочницы.
+- **Тесты на HEAD: 190 (161 unit + 29 integration), 0 failures** (финальный прогон тестировщика IT-3, `98bd294`):
+  model 41, core 94 (introspection/spi IT-2: 50; graph IT-3: `DependencyGraphTest` 17 +
+  `DependencyGraphEdgeCasesTest` 23; `GenerationPolicyTest` 4), dialect-postgres 6 unit (`PostgresDialectTest`),
   testkit 15 (`SandboxScriptsTest`), smoke остальных модулей 5;
   integration: `PostgresIntrospectionIT` 7 + `PostgresIntrospectionEdgeCasesIT` 12 + `PostgresSandboxIT` 10
-  (Testcontainers `postgres:16-alpine`, свежая random-схема на тест).
+  (Testcontainers `postgres:16-alpine`, свежая random-схема на тест). Графовых IT нет и не требуется —
+  чистая логика на SchemaModel.
 - CI `.github/workflows/build.yml`: job `unit` (без Docker) + job `integration` (Docker, `--info`, шаг docker info).
 
 ## Статус итераций
@@ -107,7 +139,7 @@ CLI (после IT-12): `kwombo list | generate | interactive`; пароль т�
 | IT-0 | Gradle-скелет + testkit DDL + CI | **done** (PR #1 смержен, merge-коммит `2588713`) |
 | IT-1 | Доменная модель (7 records в kwombo-model, immutable) | **done** (PR #2 смержен, merge-коммит `d3fc7a9`; AC-3/AC-4 PASS, 63 теста всего) |
 | IT-2 | Introspection + PostgreSQL CHECK, SPI диалектов | **done** (PR #3 смержен, merge-коммит `e8b4462`; AC-5…AC-8 PASS, 146 тестов всего) |
-| IT-3 | DependencyGraph (циклы, self-ref, deferred) | pending |
+| IT-3 | DependencyGraph (циклы, self-ref, deferred) + generation-SPI | **done** (PR #4 смержен, merge-коммит `a321516`; AC-9…AC-13 PASS, 190 тестов всего; ревью-фикс BLOCKER-1 — hang на параллельных FK) |
 | IT-4 | Генерация значений (registry, uniqueness, CHECK-parser) | pending |
 | IT-5 | InsertPlanner (DeferredUpdate, PendingGeneratedValue) | pending |
 | IT-6 | Export (SqlScriptExporter / JdbcDirectExecutor) | pending |
@@ -122,17 +154,25 @@ CLI (после IT-12): `kwombo list | generate | interactive`; пароль т�
 Критерии приёмки AC-1…AC-42 — в плане §7. Отчёты:
 IT-0 — `docs/tasks/ARCH-001/it0-report.md`, `it0-test-report.md`;
 IT-1 — `it1-report.md`, `it1-test-report.md`;
-IT-2 — `it2-report.md`, `it2-test-report.md` (включают цикл ревью-фиксов F1–F5).
+IT-2 — `it2-report.md`, `it2-test-report.md` (включают цикл ревью-фиксов F1–F5);
+IT-3 — `it3-report.md`, `it3-test-report.md` (включают ревью-фикс BLOCKER-1 + MINOR-1/2/3 и повторный прогон).
 
 Открытые задачи на следующие итерации:
 - ~~IT-2: инвариант непустых FK-колонок~~ — **решено в IT-2**: валидация в
   `JdbcSchemaIntrospector.buildForeignKey` (IllegalStateException), модель не тронута.
-- ~~IT-3/IT-5: детерминированный обход~~ — introspector в IT-2 сортирует имена до упаковки в records;
-  graph/planner (IT-3/IT-5) должны сохранять детерминированный обход (AC-18).
+- ~~IT-3: детерминированный обход~~ — **решено в IT-3**: `TABLE_ORDER`/`FK_ORDER` в `DependencyGraph`,
+  все обходы через отсортированные структуры; **IT-5 (InsertPlanner) обязан сохранять** (AC-18, урок №7).
+- IT-5/IT-6: выбор представителя хопа среди параллельных FK — консервативный min(FK_ORDER) среди живых;
+  если разрешимый nullable-сиблинг не min, цикл даёт UnresolvableCycleException вместо потенциального
+  успеха (безопасно, не оптимально; закреплено тестами с обеих сторон — риск №1 tester'а IT-3).
+- IT-6: DEFERRABLE-проверка при wrapInDeferredTransaction — точечный запрос диалекта (план §4.3);
+  учесть параллельные рёбра: ВСЕ отложенные FK хопа должны быть DEFERRABLE, иначе БД отвергнет план.
+- IT-6: warnings о пропущенных nullable out-of-schema FK — сейчас ребро удаляется молча;
+  surfaced-предупреждение в `ExecutionResult`.
 - IT-4: `LITERAL_ELEMENT` не покрывает скобочные/typmod-касты — расширить грамматику (урок №15).
 - IT-8: `splitTopLevelAnd` разломает MySQL `BETWEEN ... AND ...` (урок №16).
 - testkit: strip-then-split DDL дублируется в трёх IT-классах (`applyDdl`) — общий хелпер (урок №4).
 
 ---
-Последний проиндексированный коммит: `e8b4462c43a52f1af324c494eaf47f1495cd262d`
-(merge PR #3, IT-2; ветка main). Следующее обновление KB — по `git diff e8b4462..HEAD`.
+Последний проиндексированный коммит: `a321516`
+(merge PR #4, IT-3; ветка main). Следующее обновление KB — по `git diff a321516..HEAD`.
