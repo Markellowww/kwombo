@@ -134,6 +134,32 @@ class CheckColumnAttributionTest {
     }
 
     // ------------------------------------------------------------------
+    // IT-4 / lesson №15: extended cast grammar (typmod, parenthesized) via CheckGrammar
+    // ------------------------------------------------------------------
+
+    @Test
+    void typmodAndParenthesizedCastsAreAccepted() {
+        assertEquals("price", CheckColumnAttribution.attribute(
+                "CHECK ((price >= (0)::numeric(10,2)))", COLUMNS));
+        assertEquals("price", CheckColumnAttribution.attribute(
+                "CHECK ((price BETWEEN (0)::numeric(10,2) AND (1000)::numeric(10,2)))", COLUMNS));
+        assertEquals("status", CheckColumnAttribution.attribute(
+                "CHECK ((status IN ('NEW'::character varying(10), 'DONE'::character varying(10))))", COLUMNS));
+        assertEquals("price", CheckColumnAttribution.attribute(
+                "CHECK (((price)::numeric(10,2) > 0))", COLUMNS),
+                "leading column cast with typmod must be stripped too");
+    }
+
+    /** Lesson №16: compound BETWEEN + AND (MySQL renders BETWEEN verbatim) — same column: attributed. */
+    @Test
+    void compoundBetweenWithAndOnSameColumnIsAttributed() {
+        assertEquals("score", CheckColumnAttribution.attribute(
+                "score BETWEEN 0 AND 100 AND score > 10", COLUMNS));
+        // different column in the second conjunct stays unattributed
+        assertNull(CheckColumnAttribution.attribute("score BETWEEN 0 AND 100 AND age > 10", COLUMNS));
+    }
+
+    // ------------------------------------------------------------------
     // Review F4: CHECK prefix requires a word boundary — column "checkout" survives
     // ------------------------------------------------------------------
 
