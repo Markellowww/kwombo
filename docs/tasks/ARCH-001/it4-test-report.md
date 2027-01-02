@@ -2,10 +2,140 @@
 
 Ветка: `feature/ARCH-001-it4-generation`. Дата: 2027-01-02.
 
-СТАТУС: **DONE** — повторный прогон после фиксов D1/D2 (HEAD cd8f710) зелёный, оба дефекта закрыты.
-Первичный прогон (HEAD c869728) был NEEDS_FIX — детали ниже сохранены для истории.
+СТАТУС: **DONE** — повторный прогон цикл 2/3 (HEAD ccf5272) зелёный, все 7 пунктов ревью закрыты.
+История: первичный прогон (c869728) NEEDS_FIX → цикл 1/3 (cd8f710) DONE → ревью NEEDS_FIX
+(2 MAJOR + 5 MINOR) → данный повторный прогон цикла 2/3.
 
-## Повторный прогон после фиксов D1/D2 (цикл 1/3, HEAD cd8f710)
+## Повторный прогон цикл 2/3 (HEAD ccf5272)
+
+### ПРОВЕРЕНО (фактические команды)
+
+1. `gradlew.bat :kwombo-core:test --tests "...ReviewCycle2RegressionGapsTest" --no-daemon` —
+   первый прогон: 12 тестов, 1 падение — ошибка МОЕГО теста (арифметика домена: NUMERIC(5,2) +
+   `BETWEEN 1 AND 2` содержит 101 значение, а не 2); исправлен домен на `BETWEEN 1.00 AND 1.01`.
+   Повторный — BUILD SUCCESSFUL, 12/0.
+2. `gradlew.bat build integrationTest --no-daemon --rerun-tasks` — **BUILD SUCCESSFUL in 1m 6s**,
+   54 tasks executed. Docker доступен (Server 29.8.2), Testcontainers PG живьём.
+
+Фактические числа по JUnit XML (агрегация `build/test-results/**/TEST-*.xml` всех модулей):
+- **unit: 331 tests / 0 failures / 0 errors / 0 skipped** (36 suite-файлов) =
+  319 заявленных developer + 12 моих новых;
+- **IT: 29 / 0 / 0 / 0** (3 файла: PostgresIntrospectionIT 7, PostgresIntrospectionEdgeCasesIT 12,
+  PostgresSandboxIT 10) — заявление developer подтверждено, регрессий нет.
+
+Generation-сюиты: ByTypeGeneratorsTest 21 ✓, ByTypeGeneratorsEdgeCasesTest 29 ✓,
+GeneratorRegistryTest 18 ✓, GeneratorRegistryEdgeCasesTest 19 ✓, HeuristicGeneratorsTest 15 ✓,
+SimpleCheckParserTest 32 ✓, UniquenessTrackerTest 11 ✓, ReviewCycle2RegressionGapsTest 12 ✓ (новый).
+
+### СДЕЛАНО
+
+Новый тестовый файл (только `src/test/`, основной код не менялся):
+`kwombo-core/src/test/java/io/github/markellowww/kwombo/core/generation/ReviewCycle2RegressionGapsTest.java`
+— 12 тестов на пробелы покрытия фиксов цикла 2:
+- DATE epoch-days через **GeneratorRegistry** (не только прямой вызов ByTypeGenerators —
+  WARN-ветка TIMESTAMP/TIME не должна задеть DATE);
+- TIMESTAMP_WITH_TIMEZONE / TIME_WITH_TIMEZONE — та же WARN+fallback семантика, что у базовых типов;
+- Range∩InList: включительность обеих границ ([5,10] ∩ {4,5,10,11} → {5,10}),
+  scale-insensitive фильтрация (Range scale 2 vs IN scale 0), ISE на пустое пересечение
+  в порядке InList→Range (обратный к покрытому);
+- MINOR-4 для INTEGER (3000000000) и TINYINT (200) — ISE «does not fit type»;
+  граничные TINYINT (-128, 127) проходят без искажения;
+- MAJOR-1 end-to-end через registry: UNIQUE + NUMERIC(5,2) CHECK-диапазон из 2 представимых
+  значений (1.00/1.01) — 2 строки различны, 3-я → UniquenessExhaustedException;
+- спорный ISE: строковый IN vs числовой Range → ISE в ОБОИХ порядках constraint'ов;
+  симметричный числовой случай IN∩Range фильтрует ({2,3}).
+
+### Вердикт по 7 пунктам ревью (проверено кодом + тестами, не по отчёту developer)
+
+1. **MAJOR-1 — FIXED.** `UniquenessTracker.normalize()` вызывается и в `isUnique`, и в `register`;
+   `stripTrailingZeros()` для BigDecimal-элементов, null-tolerant копия сохранена
+   (`Collections.unmodifiableList(new ArrayList<>(...))`, не `List.copyOf`).
+   Тесты: register scale 1 → lookup scale 2 и наоборот, составные комбинации, 100 vs 1E+2,
+   UNIQUE+NUMERIC IN-домен из 2 значений исчерпывается на 3-й строке; мой новый тест — то же
+   для CHECK-**диапазона** (ранее покрыт только IN-путь).
+2. **MAJOR-2 — FIXED (WARN-вариант).** `GeneratorRegistry.checkRangeFor`: распознанное сужение на
+   TIMESTAMP/TIMESTAMP_WITH_TIMEZONE/TIME/TIME_WITH_TIMEZONE сбрасывается с `log.warn` (один раз
+   на ColumnMeta благодаря кэшу) — не молчаливое игнорирование. `timestampValue`/`timeValue`
+   документируют решение и генерируют по типу. DATE НЕ затронут: epoch-days сохранён
+   (проверено и через registry моим новым тестом — 200 значений в окне CHECK, >1 уникальной даты).
+   WARN проверен чтением кода (slf4j-simple, захват лога невозможен без смены зависимостей — вне роли).
+3. **MINOR-3 — FIXED.** `merge` Range+InList: список фильтруется границами через `compareTo`
+   (scale-insensitive), пусто → ISE с именем constraint'а. Оба порядка покрыты:
+   Range→InList (`mixedRangeAndInListChecksAreIntersectedNotDropped`, {5,6} достижимы),
+   InList→Range (`inListFirstThenRangeIsIntersectedToo`, {4,5}); пустое пересечение → ISE
+   (`rangeExcludingEveryInListValueFailsFast` + мой обратный порядок). Мои новые тесты добавили
+   включительность границ и cross-scale фильтрацию.
+4. **MINOR-4 — FIXED.** `integralValue`: clamp удалён, `picked < typeMin || picked > typeMax` →
+   ISE «does not fit type». SMALLINT 40000 → ISE, 32767 → as-is; мои новые: INTEGER 3000000000 → ISE,
+   TINYINT 200 → ISE, TINYINT {-128,127} → оба достижимы без искажения.
+5. **MINOR-5 — FIXED.** `indexOfCastOutsideQuotes` сканирует посимвольно с toggle по `'`
+   (SQL-escape `''` переключает дважды — остаётся внутри литерала); `'a::b'` цел, настоящий каст
+   после литерала снимается, `'a''::''b'` → `a'::'b`. Тест `doubleColonInsideStringLiteralIsNotACast`
+   (4 сценария) зелёный.
+6. **MINOR-6 — FIXED.** boolean IN: truthy() удалён, домен фильтруется по допустимости
+   (`compareTo(ONE/ZERO) == 0` для чисел; true/t/y, false/f/n для строк). IN (0) → только false ×50,
+   IN (1) → только true ×50, IN (0,1) → оба достижимы ×100, IN (2,3) → ISE. Все 4 сценария зелёные.
+7. **MINOR-7 — FIXED.** plan.md §3.3: строка `core.checks` (CheckGrammar, только JDK; потребители
+   introspection, generation) присутствует; зависимости `core.introspection` и `core.generation`
+   включают `checks`. Проверено чтением файла.
+
+### Вердикт по спорному решению: строковый IN vs числовой Range → ISE
+
+**Приемлемый fail-fast, не регрессия.** Обоснование:
+- Семантика «нераспознанное → fallback + WARN» относится к НЕраспознанным паттернам
+  (AC-16, `parse` → null). Здесь оба constraint'а РАСПОЗНАНЫ, но их пересечение пусто:
+  строковый элемент не может удовлетворить числовое сравнение в трактовке парсера.
+  Это тот же класс, что Range∩Range пусто и IN∩IN пусто — оба уже давали ISE до цикла 2.
+- Прежнее поведение было хуже обеих альтернатив: merge возвращал null → молчаливый сброс
+  ОБОИХ распознанных CHECK без WARN — генерация нарушала как минимум строковый IN.
+- Возврат нефильтрованного строкового списка (как делает код для не-BigDecimal элементов)
+  тоже нарушал бы Range; ISE — единственная ветка, не производящая заведомо невалидных данных.
+- Реалистичность сценария низка: `status >= 0 AND status IN ('NEW','DONE')` на VARCHAR —
+  вырожденный CHECK (в PG такое сравнение вообще не пройдёт без каста). Fail-fast с диагностикой
+  (имя колонки и constraint'а) лучше тихой генерации мусора.
+- Оговорка (наблюдение, не блокер): для колонки OTHER/непроверенных типов теоретически возможен
+  легитимный «numeric-looking string» CHECK, где ISE строже необходимого; для курсовой
+  (PG/MySQL/Oracle, простые паттерны) приемлемо. Поведение симметрично в обоих порядках
+  constraint'ов (проверено моим тестом `stringInVsNumericRangeFailsFastInBothCheckOrders`).
+
+### Регрессия AC-14…AC-18 + IT-2 атрибуция — PASS
+
+- AC-14: `ac14NotNullColumnNeverYieldsNullAcrossAllTypes` (10 типов × 1000) ✓ + edge-наборы.
+- AC-15: 500 различных email; UNIQUE+CHECK 2 значения → исключение на 3-й строке; составной
+  UNIQUE; бюджет ровно 20 попыток; параллельные прогоны изолированы (CountDownLatch, без sleep) ✓.
+  Новый кросс-scale range-вариант исчерпания ✓.
+- AC-16: `>= 18` / BETWEEN / IN × 1000 ✓; нераспознанный → fallback ✓; конфликты → ISE ✓;
+  TIMESTAMP/TIME распознанный числовой CHECK → WARN+fallback (новое поведение цикла 2) ✓.
+- AC-17: override > эвристика, VARCHAR(10) ≤ 10, NUMERIC(10,2) scale ≤ 2 ✓.
+- AC-18: одинаковый seed → идентичные строки и последовательности (в т.ч. 4 параллельных прогона) ✓.
+- IT-2 атрибуция: CheckColumnAttributionTest 18/18 ✓ (unit), PostgresIntrospectionIT 7 ✓ +
+  PostgresIntrospectionEdgeCasesIT 12 ✓ (живой PG) — общая грамматика CheckGrammar не сломана
+  (CheckGrammarTest 11 ✓).
+
+### Наблюдения (не блокеры, для IT-5/6 и reviewer)
+
+- `merge` InList∩InList использует `retainAll` → `BigDecimal.equals` (scale-SENSITIVE):
+  два CHECK `IN (1.0)` и `IN (1.00)` на одной колонке дадут ложный ISE «no common value»,
+  хотя числа равны. Range∩InList в том же методе сравнивает через compareTo — несогласованность.
+  Сценарий экзотический (два IN-CHECK с разными scale одних чисел); MAJOR-1 касался только
+  UniquenessTracker. Рекомендация: нормализовать и здесь (IT-5 или точечный фикс).
+- `SimpleCheckParser.parseConjunction`: смешение IN и сравнений в ОДНОМ выражении по-прежнему
+  → null (fallback без сужения), тогда как два ОТДЕЛЬНЫХ constraint'а пересекаются в merge.
+  Задокументировано тестом `mixedInAndComparisonConjunctionIsUnsupported` — осознанное упрощение,
+  согласовать полноту в IT-5+.
+- WARN по-прежнему проверяется чтением кода (slf4j-simple без list-аппендера) — рекомендация
+  из цикла 1 остаётся.
+- Прежние риски (precision вне дефолтного домена, вырожденный односторонний decimal CHECK,
+  date-литералы в парсере, контракт составного UNIQUE для планировщика) — без изменений, IT-5/6/8.
+
+### Коммит
+
+Новый тестовый файл и дополнение отчёта закоммичены в `feature/ARCH-001-it4-generation`
+(без push/merge, ветка не переключалась).
+
+---
+
+## Повторный прогон после фиксов D1/D2 (цикл 1/3, HEAD cd8f710) — история
 
 ### ПРОВЕРЕНО
 
