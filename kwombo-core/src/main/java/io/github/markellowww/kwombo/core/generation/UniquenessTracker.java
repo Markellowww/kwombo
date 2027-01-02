@@ -2,6 +2,7 @@ package io.github.markellowww.kwombo.core.generation;
 
 import io.github.markellowww.kwombo.core.spi.GenerationContext;
 
+import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
@@ -35,7 +36,7 @@ public final class UniquenessTracker implements GenerationContext.UniquenessTrac
     public boolean isUnique(String constraintName, List<Object> values) {
         Objects.requireNonNull(constraintName, "constraintName");
         Objects.requireNonNull(values, "values");
-        return !usedValues.getOrDefault(constraintName, Set.of()).contains(values);
+        return !usedValues.getOrDefault(constraintName, Set.of()).contains(normalize(values));
     }
 
     @Override
@@ -45,6 +46,22 @@ public final class UniquenessTracker implements GenerationContext.UniquenessTrac
         // null-tolerant copy: a nullable member of a composite UNIQUE (or a column not
         // yet generated) contributes null — List.copyOf would throw NPE on such elements
         usedValues.computeIfAbsent(constraintName, name -> new HashSet<>())
-                .add(Collections.unmodifiableList(new ArrayList<>(values)));
+                .add(normalize(values));
+    }
+
+    /**
+     * Scale-insensitive, null-tolerant, immutable copy of a combination.
+     * {@link BigDecimal#equals} is scale-sensitive (1.0 ≠ 1.00), but SQL UNIQUE on
+     * NUMERIC compares numbers NUMERICALLY — an IN literal with scale 1 and a range
+     * draw with scale 2 of the same number MUST collide. Numeric elements are
+     * canonicalized via {@link BigDecimal#stripTrailingZeros()} on BOTH lookup and
+     * registration so equality matches the database semantics.
+     */
+    private static List<Object> normalize(List<Object> values) {
+        List<Object> copy = new ArrayList<>(values.size());
+        for (Object value : values) {
+            copy.add(value instanceof BigDecimal number ? number.stripTrailingZeros() : value);
+        }
+        return Collections.unmodifiableList(copy);
     }
 }

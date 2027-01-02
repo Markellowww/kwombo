@@ -135,8 +135,25 @@ public final class GeneratorRegistry {
             }
             merged = merge(merged, parsed, check.name(), column.name());
         }
+        if (merged != null && isTemporalWithAmbiguousCheckUnits(column.sqlType())) {
+            // AC-16: a recognized CHECK must be honored OR dropped with a WARN. Numeric
+            // bounds on TIMESTAMP/TIME have no unambiguous unit (epoch days? seconds of
+            // day? millis?) — unlike DATE, where epoch-day semantics is documented.
+            // Consistent decision for BOTH types: ignore the narrowing with one WARN
+            // per column (this method runs once per ColumnMeta thanks to the cache).
+            log.warn("CHECK on column '{}' of type {} is recognized but not interpreted "
+                    + "(numeric bounds on TIMESTAMP/TIME are unit-ambiguous) — "
+                    + "falling back to type-based generation", column.name(), column.sqlType());
+            merged = null;
+        }
         checkRanges.put(column, merged);
         return merged;
+    }
+
+    /** TIMESTAMP/TIME families: the type generator does not interpret CHECK narrowings. */
+    private static boolean isTemporalWithAmbiguousCheckUnits(JDBCType type) {
+        return type == JDBCType.TIMESTAMP || type == JDBCType.TIMESTAMP_WITH_TIMEZONE
+                || type == JDBCType.TIME || type == JDBCType.TIME_WITH_TIMEZONE;
     }
 
     /** One WARN per unsupported JDBC type: the fallback is a size-bounded string / UUID token. */
@@ -148,7 +165,7 @@ public final class GeneratorRegistry {
         }
     }
 
-    /** Intersects parsed constraints of one column; incompatible kinds fall back with WARN. */
+    /** Intersects parsed constraints of one column; mixed kinds intersect too (review MINOR-3). */
     private static CheckRange merge(CheckRange accumulated, CheckRange next, String constraintName, String column) {
         if (accumulated == null) {
             return next;
@@ -173,9 +190,26 @@ public final class GeneratorRegistry {
             }
             return new CheckRange.InList(common);
         }
-        log.warn("CHECK constraint '{}' on column '{}' mixes value lists with ranges — "
-                + "falling back to type-based generation", constraintName, column);
-        return null;
+        // Range + InList: filter the list by the bounds instead of dropping BOTH checks
+        // (review MINOR-3 — returning null silently discarded the recognized narrowing).
+        CheckRange.Range range = accumulated instanceof CheckRange.Range r
+                ? r : (CheckRange.Range) next;
+        CheckRange.InList inList = accumulated instanceof CheckRange.InList l
+                ? l : (CheckRange.InList) next;
+        List<Object> within = new ArrayList<>();
+        for (Object value : inList.values()) {
+            if (value instanceof BigDecimal number
+                    && (range.min() == null || number.compareTo(range.min()) >= 0)
+                    && (range.max() == null || number.compareTo(range.max()) <= 0)) {
+                within.add(value);
+            }
+        }
+        if (within.isEmpty()) {
+            throw new IllegalStateException("Conflicting CHECK constraints on column '" + column
+                    + "': IN list has no value within range [" + range.min() + ", " + range.max()
+                    + "] (constraint '" + constraintName + "')");
+        }
+        return new CheckRange.InList(within);
     }
 
     // ------------------------------------------------------------------

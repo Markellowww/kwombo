@@ -91,4 +91,30 @@ class UniquenessTrackerTest {
         assertFalse(tracker.isUnique("uq", List.of("a")));
         assertTrue(tracker.isUnique("uq", List.of("b")));
     }
+
+    // ------------------------------------------------------------------
+    // review cycle 2 MAJOR-1: BigDecimal.equals is scale-sensitive, SQL UNIQUE is not
+    // ------------------------------------------------------------------
+
+    @Test
+    void bigDecimalsOfDifferentScaleRepresentTheSameUniqueValue() {
+        UniquenessTracker tracker = new UniquenessTracker();
+        tracker.register("uq_amount", List.of(new java.math.BigDecimal("1.0")));
+        assertFalse(tracker.isUnique("uq_amount", List.of(new java.math.BigDecimal("1.00"))),
+                "1.0 and 1.00 are the SAME number — SQL UNIQUE on NUMERIC must collide");
+        assertFalse(tracker.isUnique("uq_amount", List.of(new java.math.BigDecimal("1"))));
+        assertTrue(tracker.isUnique("uq_amount", List.of(new java.math.BigDecimal("1.01"))));
+    }
+
+    @Test
+    void scaleNormalizationAppliesToCompositeMembersAndBothDirections() {
+        UniquenessTracker tracker = new UniquenessTracker();
+        // registration with scale 2, lookup with scale 1 (range draw vs IN literal)
+        tracker.register("uq_pair", List.of("A", new java.math.BigDecimal("2.00")));
+        assertFalse(tracker.isUnique("uq_pair", List.of("A", new java.math.BigDecimal("2.0"))));
+        assertTrue(tracker.isUnique("uq_pair", List.of("B", new java.math.BigDecimal("2.0"))));
+        // trailing-zero integers normalize too (100 vs 1E+2 after stripping)
+        tracker.register("uq_int", List.of(new java.math.BigDecimal("100")));
+        assertFalse(tracker.isUnique("uq_int", List.of(new java.math.BigDecimal("1E+2"))));
+    }
 }

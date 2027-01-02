@@ -64,7 +64,7 @@ public final class ByTypeGenerators {
             case BOOLEAN, BIT -> booleanValue(column, random, checkRange);
             case DATE -> dateValue(random, checkRange);
             case TIMESTAMP, TIMESTAMP_WITH_TIMEZONE -> timestampValue(random, checkRange);
-            case TIME, TIME_WITH_TIMEZONE -> LocalTime.of(random.nextInt(24), random.nextInt(60), random.nextInt(60));
+            case TIME, TIME_WITH_TIMEZONE -> timeValue(random, checkRange);
             case CHAR, VARCHAR, LONGVARCHAR, NCHAR, NVARCHAR, LONGNVARCHAR, CLOB, NCLOB ->
                     stringValue(column, random, checkRange);
             default -> fallbackValue(column, random, checkRange);
@@ -93,7 +93,13 @@ public final class ByTypeGenerators {
         long typeMax = integralTypeMax(column.sqlType());
         if (checkRange instanceof CheckRange.InList inList) {
             long picked = pickFromList(inList.values(), random).longValueExact();
-            return castIntegral(column.sqlType(), clamp(picked, typeMin, typeMax));
+            if (picked < typeMin || picked > typeMax) {
+                // consistent with string/decimal InList handling: never silently distort
+                // a CHECK value (review MINOR-4 — clamp turned 40000 into 32767)
+                throw new IllegalStateException("CHECK value " + picked + " does not fit type "
+                        + column.sqlType() + " of column '" + column.name() + "'");
+            }
+            return castIntegral(column.sqlType(), picked);
         }
         // CHECK bounds are hard constraints; the default domain is only a preference:
         // intersect CHECK with the TYPE bounds first, then try to keep the default too.
@@ -164,10 +170,6 @@ public final class ByTypeGenerators {
             case TINYINT -> Byte.MAX_VALUE;
             default -> Integer.MAX_VALUE;
         };
-    }
-
-    private static long clamp(long value, long min, long max) {
-        return Math.max(min, Math.min(max, value));
     }
 
     // ------------------------------------------------------------------
@@ -253,8 +255,33 @@ public final class ByTypeGenerators {
 
     private static boolean booleanValue(ColumnMeta column, Random random, CheckRange checkRange) {
         if (checkRange instanceof CheckRange.InList inList) {
-            Object picked = inList.values().get(random.nextInt(inList.values().size()));
-            return truthy(picked);
+            // Review MINOR-6: an IN element only admits the boolean value(s) it equals —
+            // 0 admits false ONLY (truthy() would map every non-zero number to true and
+            // IN (0,1) could pick 0 yet return true). Filter the domain first, pick from
+            // the admissible values; an empty domain fails fast.
+            boolean canBeTrue = false;
+            boolean canBeFalse = false;
+            for (Object literal : inList.values()) {
+                if (literal instanceof BigDecimal number) {
+                    canBeTrue |= number.compareTo(BigDecimal.ONE) == 0;
+                    canBeFalse |= number.compareTo(BigDecimal.ZERO) == 0;
+                } else {
+                    String text = String.valueOf(literal).toLowerCase(Locale.ROOT);
+                    canBeTrue |= text.equals("true") || text.equals("t") || text.equals("y");
+                    canBeFalse |= text.equals("false") || text.equals("f") || text.equals("n");
+                }
+            }
+            if (canBeTrue && canBeFalse) {
+                return random.nextBoolean();
+            }
+            if (canBeTrue) {
+                return true;
+            }
+            if (canBeFalse) {
+                return false;
+            }
+            throw new IllegalStateException("CHECK IN list admits no boolean value (0/1) for column '"
+                    + column.name() + "'");
         }
         if (checkRange instanceof CheckRange.Range range) {
             // BIT(1) mapped to BOOLEAN with numeric bounds 0/1; a value is allowed
@@ -275,14 +302,6 @@ public final class ByTypeGenerators {
             }
         }
         return random.nextBoolean();
-    }
-
-    private static boolean truthy(Object literal) {
-        if (literal instanceof BigDecimal number) {
-            return number.compareTo(BigDecimal.ZERO) != 0;
-        }
-        String text = String.valueOf(literal).toLowerCase(Locale.ROOT);
-        return text.equals("true") || text.equals("t") || text.equals("1") || text.equals("y");
     }
 
     private static LocalDate dateValue(Random random, CheckRange checkRange) {
@@ -306,9 +325,20 @@ public final class ByTypeGenerators {
     }
 
     private static LocalDateTime timestampValue(Random random, CheckRange checkRange) {
-        // Numeric CHECK bounds on TIMESTAMP are not interpreted (unit ambiguity) — last N years.
+        // Documented decision (review cycle 2 MAJOR-2): numeric CHECK bounds on TIMESTAMP
+        // are unit-ambiguous (epoch days? seconds? millis?) and are NOT interpreted here —
+        // the date part comes from the default last-N-years window. GeneratorRegistry
+        // drops such narrowings with a WARN (AC-16: recognized -> honored OR warned),
+        // so a non-null checkRange only reaches this method on direct API calls.
         LocalDate date = dateValue(random, null);
         return date.atTime(LocalTime.of(random.nextInt(24), random.nextInt(60), random.nextInt(60)));
+    }
+
+    private static LocalTime timeValue(Random random, CheckRange checkRange) {
+        // Same documented decision as timestampValue (review cycle 2 MAJOR-2): a numeric
+        // CHECK on TIME has no unambiguous unit — ignored here, GeneratorRegistry warns
+        // and falls back (AC-16). Full day domain is generated.
+        return LocalTime.of(random.nextInt(24), random.nextInt(60), random.nextInt(60));
     }
 
     private static String stringValue(ColumnMeta column, Random random, CheckRange checkRange) {

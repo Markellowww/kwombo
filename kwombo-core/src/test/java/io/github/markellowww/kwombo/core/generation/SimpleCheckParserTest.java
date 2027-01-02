@@ -151,6 +151,21 @@ class SimpleCheckParserTest {
         assertEquals(List.of("O'Brien"), inList(SimpleCheckParser.parse("name = 'O''Brien'")).values());
     }
 
+    @Test
+    void doubleColonInsideStringLiteralIsNotACast() {
+        // review cycle 2 MINOR-5: indexOf("::") used to truncate 'a::b' to 'a'
+        assertEquals(List.of("a::b"),
+                inList(SimpleCheckParser.parse("status IN ('a::b')")).values());
+        assertEquals(List.of("a::b"),
+                inList(SimpleCheckParser.parse("status = 'a::b'")).values());
+        // a real cast AFTER such a literal is still stripped
+        assertEquals(List.of("a::b"),
+                inList(SimpleCheckParser.parse("(status)::text = ('a::b')::character varying")).values());
+        // escaped quotes around the :: body stay intact
+        assertEquals(List.of("a'::'b"),
+                inList(SimpleCheckParser.parse("status IN ('a''::''b')")).values());
+    }
+
     // ------------------------------------------------------------------
     // unrecognized -> null (fallback + WARN in the registry)
     // ------------------------------------------------------------------

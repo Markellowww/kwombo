@@ -110,3 +110,58 @@ SimpleCheckParserTest, UniquenessTrackerTest, GenerationTestSupport.
 - `gradlew.bat build integrationTest --no-daemon --rerun-tasks` — BUILD SUCCESSFUL (54 tasks).
 - По JUnit XML: unit **299 tests, 0 failures, 0 errors, 0 skipped** (35 suite-файлов);
   integration **29 tests, 0 failures, 0 errors, 0 skipped** (3 suite-файла).
+
+## Исправления после ревью (цикл 2/3)
+
+Прерванная сессия предшественника оставила незакоммиченными основную часть правок
+(main-код всех 7 пунктов + 14 тестов); данная сессия проверила diff, добавила
+5 недостающих тестов и довела до коммита. Статус по пунктам:
+
+- **MAJOR-1 — UniquenessTracker, нормализация BigDecimal** (было сделано, проверено):
+  `normalize()` со `stripTrailingZeros()` на И lookup, И register — UNIQUE на NUMERIC
+  ловит 1.0 == 1.00 == 1E+0 в обе стороны, включая составные комбинации; null-tolerant
+  копия сохранена. Тесты: `bigDecimalsOfDifferentScaleRepresentTheSameUniqueValue`,
+  `scaleNormalizationAppliesToCompositeMembersAndBothDirections`,
+  `uniqueNumericWithInCheckRecognizesDuplicatesAcrossScales` (исчерпание домена из 2 значений).
+- **MAJOR-2 — TIMESTAMP/TIME, распознанный числовой CHECK** (было сделано, проверено):
+  выбран вариант WARN (не epoch-days): числовые границы на TIMESTAMP/TIME единице-неоднозначны,
+  `GeneratorRegistry.checkRangeFor` сбрасывает такое сужение с одним WARN на колонку
+  (кэш по ColumnMeta) и генерирует по типу; `timestampValue`/`timeValue` документированы.
+  DATE по-прежнему трактует числа как epoch-days. Тесты:
+  `numericCheckOnTimestampIsIgnoredWithWarnNotSilently`, `numericCheckOnTimeIsIgnoredWithWarnNotSilently`.
+- **MINOR-3 — merge Range+InList** (было сделано, дополнено тестами): пересечение вместо
+  сброса обоих — список фильтруется границами (compareTo, scale-insensitive); пустое
+  пересечение → IllegalStateException. Добавлены тесты на обратный порядок
+  (`inListFirstThenRangeIsIntersectedToo`) и строковый список против числового Range —
+  fail-fast, а не молчаливый возврат нефильтрованного списка
+  (`rangeExcludingEveryStringInListValueFailsFast`); базовые:
+  `mixedRangeAndInListChecksAreIntersectedNotDropped`, `rangeExcludingEveryInListValueFailsFast`.
+- **MINOR-4 — integral InList вне границ типа** (было сделано, проверено): clamp удалён,
+  IllegalStateException «does not fit type» (40000 в SMALLINT больше не становится 32767).
+  Тесты: `smallintInListValueOutsideTypeBoundsFailsFastInsteadOfClamping`,
+  `integralInListValueInsideTypeBoundsIsReturnedAsIs`.
+- **MINOR-5 — SimpleCheckParser, '::' вне кавычек** (было сделано, проверено):
+  `indexOfCastOutsideQuotes` сканирует с учётом строковых литералов и SQL-escape `''`;
+  `'a::b'` не режется, настоящий каст после литерала по-прежнему снимается.
+  Тест: `doubleColonInsideStringLiteralIsNotACast` (4 сценария).
+- **MINOR-6 — boolean IN-ветка** (было сделано, дополнено тестами): truthy() удалён;
+  домен фильтруется по допустимости (0 → только false, 1 → только true), IN (0,1) даёт
+  оба значения, IN (2,3) → IllegalStateException. Добавлены тесты
+  `booleanInListWithZeroOnlyAlwaysYieldsFalse`, `booleanInListWithOneOnlyAlwaysYieldsTrue`;
+  базовые: `booleanInListZeroAndOneAllowsBothValues`, `booleanInListWithoutZeroOrOneFailsFast`.
+- **MINOR-7 — plan.md §3.3** (было сделано, проверено): добавлена строка `core.checks`
+  (`CheckGrammar`, только JDK; потребители introspection, generation); зависимости
+  `core.introspection` и `core.generation` дополнены `checks`.
+
+Проверки (фактические):
+- `gradlew.bat :kwombo-core:test --no-daemon` — BUILD SUCCESSFUL.
+- `gradlew.bat build integrationTest --no-daemon --rerun-tasks` — BUILD SUCCESSFUL (54 tasks).
+  Первый прогон упал на инициализации Testcontainers (Docker Desktop не был запущен);
+  после запуска Docker Desktop повторный прогон полностью зелёный.
+- По JUnit XML (`build/test-results/**/TEST-*.xml`):
+  unit **319 tests, 0 failures, 0 errors, 0 skipped** (35 suite-файлов);
+  integration **29 tests, 0 failures, 0 errors, 0 skipped** (3 suite-файла).
+  Прирост +20 к циклу 1 (14 тестов предшественника + 5 данной сессии + 1 переписанный
+  вместо удалённого `mixedRangeAndInListChecksFallBackToTypeGeneration`, семантика которого
+  заменена пересечением). Generation-наборы: ByTypeGeneratorsEdgeCasesTest 29,
+  GeneratorRegistryEdgeCasesTest 19, SimpleCheckParserTest 32, UniquenessTrackerTest 11.

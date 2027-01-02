@@ -132,6 +132,76 @@ class GeneratorRegistryEdgeCasesTest {
                 "exhaustion must stop after exactly MAX_ATTEMPTS draws");
     }
 
+    @Test
+    void uniqueNumericWithInCheckRecognizesDuplicatesAcrossScales() {
+        // review cycle 2 MAJOR-1: NUMERIC(5,2) + CHECK IN (1.0, 2.0) — IN literals carry
+        // scale 1, the generator pads them to column scale 2 (1.00 / 2.00). SQL UNIQUE
+        // compares numerically, so the domain is exactly {1, 2}: two rows succeed with
+        // distinct numbers, the 3rd exhausts within the attempt budget.
+        ColumnMeta amount = column("amount", JDBCType.NUMERIC, 5, 2, check("amount IN (1.0, 2.0)"));
+        TableMeta table = tableOf(amount, new UniqueConstraintMeta("uq_amount", List.of("amount")));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(21L));
+        GenerationContext context = new DefaultGenerationContext(seeded(21L));
+
+        java.math.BigDecimal first = (java.math.BigDecimal) registry.generate(table, amount, context);
+        java.math.BigDecimal second = (java.math.BigDecimal) registry.generate(table, amount, context);
+        assertTrue(first.compareTo(second) != 0, "accepted NUMERIC values must be numerically distinct");
+        assertTimeoutPreemptively(Duration.ofSeconds(10),
+                () -> assertThrows(UniquenessExhaustedException.class,
+                        () -> registry.generate(table, amount, context)),
+                "2-value IN domain must exhaust on the 3rd row regardless of BigDecimal scale");
+    }
+
+    // ------------------------------------------------------------------
+    // review cycle 2 MAJOR-2: recognized CHECK on TIMESTAMP/TIME -> WARN + fallback
+    // ------------------------------------------------------------------
+
+    @Test
+    void numericCheckOnTimestampIsIgnoredWithWarnNotSilently() {
+        // AC-16: a recognized CHECK must be honored OR dropped with a WARN. Numeric
+        // bounds on TIMESTAMP are unit-ambiguous — the documented decision is WARN +
+        // type-based fallback (last-5-years window), never a silent narrowing/ignore.
+        ColumnMeta created = column("created", JDBCType.TIMESTAMP, 29, 6,
+                check("created BETWEEN 18000 AND 18100"));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(22L));
+        GenerationContext context = new DefaultGenerationContext(seeded(22L));
+        TableMeta table = tableOf(created);
+        java.time.LocalDateTime upper = java.time.LocalDate.now().plusDays(1).atStartOfDay();
+        java.time.LocalDateTime lower =
+                java.time.LocalDate.now().minusYears(ByTypeGenerators.DATE_YEARS_BACK).atStartOfDay();
+        for (int i = 0; i < 100; i++) {
+            java.time.LocalDateTime value = (java.time.LocalDateTime) registry.generate(table, created, context);
+            assertNotNull(value);
+            assertTrue(!value.isBefore(lower) && value.isBefore(upper),
+                    "TIMESTAMP fallback must stay in the default window, got " + value);
+        }
+    }
+
+    @Test
+    void numericCheckOnTimeIsIgnoredWithWarnNotSilently() {
+        // same consistent decision for TIME: full-day domain, WARN logged by the registry
+        ColumnMeta at = column("at", JDBCType.TIME, 8, 0, check("at BETWEEN 3600 AND 7200"));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(23L));
+        GenerationContext context = new DefaultGenerationContext(seeded(23L));
+        TableMeta table = tableOf(at);
+        for (int i = 0; i < 100; i++) {
+            java.time.LocalTime value = (java.time.LocalTime) registry.generate(table, at, context);
+            assertNotNull(value);
+            assertTrue(value.getHour() < 24 && value.getMinute() < 60 && value.getSecond() < 60);
+        }
+    }
+
+    @Test
+    void rangeExcludingEveryStringInListValueFailsFast() {
+        // review cycle 2 MINOR-3: a numeric Range against a string IN list admits no
+        // element — must fail fast, NOT silently return the unfiltered string list
+        ColumnMeta status = varchar("status", 10, check("status >= 0"), check("status IN ('NEW', 'DONE')"));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(26L));
+        IllegalStateException conflict = assertThrows(IllegalStateException.class,
+                () -> registry.generatorFor(status));
+        assertTrue(conflict.getMessage().contains("status"));
+    }
+
     // ------------------------------------------------------------------
     // concurrent requests: independent runs must not share state
     // ------------------------------------------------------------------
@@ -300,18 +370,49 @@ class GeneratorRegistryEdgeCasesTest {
     }
 
     @Test
-    void mixedRangeAndInListChecksFallBackToTypeGeneration() {
-        // incompatible kinds cannot be intersected -> WARN + plain type domain,
-        // generation must not fail (documented fallback of GeneratorRegistry.merge)
-        ColumnMeta qty = integer("qty", check("qty >= 1"), check("qty IN (5, 6)"));
+    void mixedRangeAndInListChecksAreIntersectedNotDropped() {
+        // review cycle 2 MINOR-3: Range + InList intersect — the list is filtered by
+        // the bounds; both recognized CHECKs stay enforced (no silent fallback)
+        ColumnMeta qty = integer("qty", check("qty >= 5"), check("qty IN (4, 5, 6)"));
         GeneratorRegistry registry = new GeneratorRegistry(seeded(12L));
         GenerationContext context = new DefaultGenerationContext(seeded(12L));
         TableMeta table = tableOf(qty);
-        for (int i = 0; i < 100; i++) {
+        Set<Object> seen = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
             Object value = registry.generate(table, qty, context);
-            assertNotNull(value);
-            assertTrue(value instanceof Integer, "fallback must use the type generator");
+            assertTrue(List.of(5, 6).contains(value),
+                    "qty " + value + " outside the Range ∩ InList intersection {5, 6}");
+            seen.add(value);
         }
+        assertEquals(Set.of(5, 6), seen, "both surviving values must remain reachable");
+    }
+
+    @Test
+    void inListFirstThenRangeIsIntersectedToo() {
+        // review cycle 2 MINOR-3: merge must be order-independent — InList accumulated
+        // first, Range next filters the same way as Range-then-InList
+        ColumnMeta qty = integer("qty", check("qty IN (4, 5, 6)"), check("qty <= 5"));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(25L));
+        GenerationContext context = new DefaultGenerationContext(seeded(25L));
+        TableMeta table = tableOf(qty);
+        Set<Object> seen = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            Object value = registry.generate(table, qty, context);
+            assertTrue(List.of(4, 5).contains(value),
+                    "qty " + value + " outside the InList ∩ Range intersection {4, 5}");
+            seen.add(value);
+        }
+        assertEquals(Set.of(4, 5), seen, "both surviving values must remain reachable");
+    }
+
+    @Test
+    void rangeExcludingEveryInListValueFailsFast() {
+        // empty Range ∩ InList -> IllegalStateException, consistent with disjoint IN lists
+        ColumnMeta qty = integer("qty", check("qty >= 10"), check("qty IN (5, 6)"));
+        GeneratorRegistry registry = new GeneratorRegistry(seeded(24L));
+        IllegalStateException conflict = assertThrows(IllegalStateException.class,
+                () -> registry.generatorFor(qty));
+        assertTrue(conflict.getMessage().contains("qty"));
     }
 
     // ------------------------------------------------------------------

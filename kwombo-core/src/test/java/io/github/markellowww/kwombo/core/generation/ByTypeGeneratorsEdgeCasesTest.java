@@ -148,6 +148,56 @@ class ByTypeGeneratorsEdgeCasesTest {
     }
 
     @Test
+    void booleanInListZeroAndOneAllowsBothValues() {
+        // review cycle 2 MINOR-6: IN (0,1) must reach BOTH values — picking 0 must
+        // yield false, not a truthy-mapped true
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = SimpleCheckParser.parse("flag IN (0, 1)");
+        GenerationContext ctx = context(54L);
+        Set<Object> seen = new HashSet<>();
+        for (int i = 0; i < 100; i++) {
+            seen.add(ByTypeGenerators.generate(flag, ctx, range));
+        }
+        assertEquals(Set.of(Boolean.TRUE, Boolean.FALSE), seen,
+                "IN (0,1) must keep both boolean values reachable");
+    }
+
+    @Test
+    void booleanInListWithZeroOnlyAlwaysYieldsFalse() {
+        // review cycle 2 MINOR-6: IN (0) admits false ONLY — truthy() mapped every
+        // number (incl. 0) unpredictably; the filtered domain must be deterministic
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = SimpleCheckParser.parse("flag IN (0)");
+        GenerationContext ctx = context(56L);
+        for (int i = 0; i < 50; i++) {
+            assertEquals(Boolean.FALSE, ByTypeGenerators.generate(flag, ctx, range),
+                    "IN (0) must always yield false");
+        }
+    }
+
+    @Test
+    void booleanInListWithOneOnlyAlwaysYieldsTrue() {
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = SimpleCheckParser.parse("flag IN (1)");
+        GenerationContext ctx = context(57L);
+        for (int i = 0; i < 50; i++) {
+            assertEquals(Boolean.TRUE, ByTypeGenerators.generate(flag, ctx, range),
+                    "IN (1) must always yield true");
+        }
+    }
+
+    @Test
+    void booleanInListWithoutZeroOrOneFailsFast() {
+        // IN (2,3) admits neither false (0) nor true (1) — truthy() used to map both
+        // to true; the correct behavior is fail-fast like the [2,3] range case
+        ColumnMeta flag = column("flag", JDBCType.BOOLEAN, 1, 0);
+        CheckRange range = SimpleCheckParser.parse("flag IN (2, 3)");
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> ByTypeGenerators.generate(flag, context(55L), range));
+        assertTrue(error.getMessage().contains("flag"));
+    }
+
+    @Test
     void bitTypeIsGeneratedAsBoolean() {
         ColumnMeta bit = column("bit", JDBCType.BIT, 1, 0);
         assertInstanceOf(Boolean.class, ByTypeGenerators.generate(bit, context(39L), null));
@@ -212,6 +262,28 @@ class ByTypeGeneratorsEdgeCasesTest {
     // ------------------------------------------------------------------
     // singleton IN lists across types
     // ------------------------------------------------------------------
+
+    @Test
+    void smallintInListValueOutsideTypeBoundsFailsFastInsteadOfClamping() {
+        // review cycle 2 MINOR-4: 40000 does not fit SMALLINT — clamping it to 32767
+        // silently violated the CHECK; fail fast like string/decimal InList handling
+        ColumnMeta s = column("s", JDBCType.SMALLINT, 5, 0);
+        CheckRange range = SimpleCheckParser.parse("s IN (40000)");
+        IllegalStateException error = assertThrows(IllegalStateException.class,
+                () -> ByTypeGenerators.generate(s, context(52L), range));
+        assertTrue(error.getMessage().contains("does not fit type"),
+                "expected a type-fit diagnostic, got: " + error.getMessage());
+    }
+
+    @Test
+    void integralInListValueInsideTypeBoundsIsReturnedAsIs() {
+        ColumnMeta s = column("s", JDBCType.SMALLINT, 5, 0);
+        CheckRange range = SimpleCheckParser.parse("s IN (32767)");
+        GenerationContext ctx = context(53L);
+        for (int i = 0; i < 20; i++) {
+            assertEquals((short) 32767, ByTypeGenerators.generate(s, ctx, range));
+        }
+    }
 
     @Test
     void singletonInListAlwaysYieldsTheOnlyValue() {

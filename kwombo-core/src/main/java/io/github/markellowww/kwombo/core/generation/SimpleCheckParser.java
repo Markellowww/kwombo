@@ -214,7 +214,7 @@ public final class SimpleCheckParser {
     /** Strips parens/cast from a captured literal token and converts it to BigDecimal or String. */
     static Object literalValue(String token) {
         String literal = token.trim();
-        int cast = literal.indexOf("::");
+        int cast = indexOfCastOutsideQuotes(literal);
         if (cast >= 0) {
             literal = literal.substring(0, cast).trim();
         }
@@ -229,6 +229,25 @@ public final class SimpleCheckParser {
         } catch (NumberFormatException e) {
             return null;
         }
+    }
+
+    /**
+     * Position of the {@code ::} cast separator OUTSIDE string literals, or -1.
+     * A plain {@code indexOf("::")} would truncate a value like {@code 'a::b'}
+     * (review MINOR-5); SQL-escaped quotes ({@code ''}) toggle twice and keep the
+     * scanner inside the literal.
+     */
+    private static int indexOfCastOutsideQuotes(String literal) {
+        boolean inString = false;
+        for (int i = 0; i < literal.length() - 1; i++) {
+            char c = literal.charAt(i);
+            if (c == '\'') {
+                inString = !inString;
+            } else if (!inString && c == ':' && literal.charAt(i + 1) == ':') {
+                return i;
+            }
+        }
+        return -1;
     }
 
     private static BigDecimal literalNumber(String token) {
