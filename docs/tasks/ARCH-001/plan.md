@@ -126,9 +126,10 @@ kwombo/
 | Пакет | Классы/интерфейсы | Разрешено зависеть от |
 |---|---|---|
 | `core.spi` | `ValueGenerator`, `GenerationContext`, `GenerationPolicy` (record + `defaults()`), `ParentRowStrategy` (enum ONE_SHARED / ONE_PER_CHILD), `SqlDialect`, `CheckConstraintReader`, `NoOpCheckConstraintReader`, `DialectRegistry`, `GenericDialect` | model |
-| `core.introspection` | `SchemaIntrospector` (интерфейс), `JdbcSchemaIntrospector` | model, spi |
+| `core.introspection` | `SchemaIntrospector` (интерфейс), `JdbcSchemaIntrospector` | model, spi, checks |
+| `core.checks` | `CheckGrammar` (общая грамматия простых CHECK: литералы/касты, нормализация, top-level AND) | только JDK; потребители: introspection, generation |
 | `core.graph` | `DependencyGraph` (`from(SchemaModel)`, `findCycles()`, `resolveInsertOrder(TableRef, GenerationPolicy)`), `InsertOrderResult`, `DeferredFk`, `UnresolvableCycleException` | model, spi |
-| `core.generation` | `GeneratorRegistry`, `UniquenessTracker`, `ByTypeGenerators`, `HeuristicGenerators` (DataFaker), `SimpleCheckParser`, `CheckRange` (sealed: Range / InList) | model, spi |
+| `core.generation` | `GeneratorRegistry`, `UniquenessTracker`, `ByTypeGenerators`, `HeuristicGenerators` (DataFaker), `SimpleCheckParser`, `CheckRange` (sealed: Range / InList) | model, spi, checks |
 | `core.plan` | `InsertPlanner`, `RowValues`, `TableInsertStep`, `InsertPlan`, `DeferredUpdate`, `PendingGeneratedValue` (маркер авто-PK) | model, spi, graph, generation |
 | `core.export` | `InsertExecutor` (интерфейс), `ExecutionResult`, `SqlScriptExporter`, `JdbcDirectExecutor` | model, spi, plan |
 | `core.api` | `TestDataGenerator` (фасад), `GenerationRequestBuilder` | все пакеты core |

@@ -12,6 +12,8 @@
 
 **Что дальше:** IT-2 смержен (PR #3, e8b4462), knowledge в main (5e01458, CI зелёный). IT-3 завершена по конвейеру: developer (d46fd14) → tester (e226a27) → reviewer NEEDS_FIX (BLOCKER-1: hang на параллельных FK в цикле) → developer фикс (c660e3f) → tester повтор (98bd294, f731111; 190 тестов, 0 failures, AC-9…AC-13 PASS) → reviewer APPROVED. Ветка feature/ARCH-001-it3-graph → push + draft PR (разрешено; merge — только человек).
 
+**IT-4 (generation), ветка feature/ARCH-001-it4-generation: reviewer APPROVED (цикл 2/3).** Все 7 пунктов ревью FIXED и подтверждены; 331 unit + 29 IT, 0 failures; AC-14…AC-18 + IT-2 регрессия PASS. MINOR-A (InList∩InList scale-sensitive retainAll в GeneratorRegistry:186 и SimpleCheckParser:127) и MINOR-B (temporal-guard после merge) — в бэклог IT-5. **Дальше: push + draft PR (разрешено; merge — только человек).**
+
 ## Заметки для следующих итераций
 - IT-2: инвариант FK (непустые sourceColumns, равенство длин source/target) — решением архитектора (minor ревью IT-1).
 - IT-3/IT-5: детерминированный обход SchemaModel.tables (Map.copyOf не гарантирует порядок итерации) — важно для seed/AC-18.
