@@ -1,9 +1,10 @@
-# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1, IT-2, IT-3)
+# Конвенции kwombo (принято на ARCH-001 / IT-0, дополнено IT-1, IT-2, IT-3, IT-4)
 
 Источники: `docs/tasks/ARCH-001/task.md` (решения человека 2026-12-30), `plan.md`,
 `it1-report.md` / `it1-test-report.md` (решения контракта модели, приняты тестировщиком),
 `it2-report.md` / `it2-test-report.md` (паттерны тестирования и логирования IT-2),
 `it3-report.md` / `it3-test-report.md` (фикстуры графа и таймауты IT-3),
+`it4-report.md` / `it4-test-report.md` (общая грамматика CHECK, clamp-семантика, бюджеты исчерпания IT-4),
 `build.gradle.kts`, `gradle/libs.versions.toml`, `.gitattributes`, `.github/workflows/build.yml`.
 
 ## Язык и код
@@ -22,6 +23,26 @@
   `NoOpCheckConstraintReader` (нет CHECK-ридера), `JdbcSchemaIntrospector` (неатрибутованные CHECK —
   WARN со списком constraint-имён; неизвестный JDBC-код типа → OTHER + WARN). Без персональных данных.
   WARN-факт в тестах проверяется по system-err XML-отчётов / перехвату System.err (slf4j-simple).
+- **Распознанный CHECK нельзя молча игнорировать** (IT-4, урок №26): либо семантика учтена,
+  либо WARN + fallback (числовой CHECK на TIMESTAMP/TIME — `GeneratorRegistry.checkRangeFor`,
+  один WARN на ColumnMeta через кэш). Пустое пересечение РАСПОЗНАННЫХ constraint'ов →
+  IllegalStateException с именем колонки/constraint'а, не тихий сброс. «fallback + WARN» —
+  только для НЕраспознанных паттернов (parse → null).
+- **Общая грамматика CHECK — `core.checks.CheckGrammar`** (IT-4, план §3.3): литералы/касты,
+  strip CHECK-префикса/скобок/каста колонки, top-level AND — в ОДНОМ месте; потребители
+  `core.introspection` (атрибуция) и `core.generation` (парсинг домена) обязаны распознавать
+  одни и те же выражения. Расширять грамматику — только здесь, не копировать regex в потребителей.
+  Идентификаторы никогда не литералы (ревью F2 IT-2).
+- **BigDecimal: числовое сравнение — compareTo / stripTrailingZeros, не equals** (IT-4, урок №23):
+  UNIQUE-трекер и пересечения доменов нормализуют scale с ОБЕИХ сторон сравнения;
+  null-tolerant копии комбинаций — `Collections.unmodifiableList(new ArrayList<>(...))`,
+  не `List.copyOf` (nullable члены составного UNIQUE). Остаток MINOR-A (retainAll) — IT-5.
+- **Clamp-семантика генерации** (IT-4, урок №25): CHECK ∩ границы типа — жёсткое пересечение
+  (пусто → ISE fail-fast); дефолтный домен [-10000, 10000] — предпочтение, пересекается только
+  если результат непуст. Бюджет UNIQUE-перегенерации — ровно `UniquenessTracker.MAX_ATTEMPTS` (20),
+  исчерпание → `UniquenessExhaustedException`, никогда не бесконечный цикл.
+- **Тернарник с числовыми ветками разных типов — запрещён для выбора boxed-типа** (IT-4, урок №24):
+  JLS 15.25 продвигает float к double; if/else с раздельными return.
 
 ## Сборка
 - **Gradle 8.14.3** (wrapper), **Kotlin DSL**, multi-module; все версии — только в **version catalog** `gradle/libs.versions.toml`.
@@ -52,6 +73,14 @@
   concurrency-проверки — `invokeAll(tasks, 20, TimeUnit.SECONDS)`, без Thread.sleep.
   Регрессионный тест обязан реально воспроизводить проблемный путь (фикстура подбирается так,
   чтобы багованный код шёл именно по нему), иначе он зелёный и на баге.
+- **Тесты исчерпания UNIQUE-домена — тоже с таймаутами** (IT-4): сценарии «домен из N значений,
+  N+1-я строка → UniquenessExhaustedException» под `assertTimeoutPreemptively(10s)`;
+  проверять и точный бюджет попыток (ровно MAX_ATTEMPTS=20 draw), и диагностику сообщения
+  (constraint/колонка/лимит). Параллельные seeded-прогоны — CountDownLatch без sleep
+  (`GeneratorRegistryEdgeCasesTest`); один контекст/трекер на run, не thread-safe —
+  разделяемый между потоками контекст контрактом не поддержан.
+- **Красные регрессионные тесты tester'а не менять при фиксе** (IT-4, цикл D1/D2): developer
+  правит только main-код; тест должен позеленеть без изменения теста.
 
 ## Git / Windows
 - **gradlew должен иметь exec-бит в индексе** (`100755`): при коммите с Windows — `git update-index --chmod=+x gradlew` (проверка `git ls-files -s gradlew`).

@@ -113,18 +113,22 @@ lower-case fallback — только при ЕДИНСТВЕННОМ case-отл
 ("Age" и age) → null (не угадываем). Возвращается оригинальное имя. На реальном PG
 неоднозначность структурно недостижима, но контракт закреплён unit-тестами.
 
-### 15. LITERAL_ELEMENT не покрывает скобочные/typmod-касты — расширить в IT-4
+### 15. LITERAL_ELEMENT не покрывает скобочные/typmod-касты — ЗАКРЫТО в IT-4
 Текущая грамматика каста: числа — `(?:::[a-zA-Z ]+)?` (без цифр/скобок в имени типа),
 строки — `::\s*[a-zA-Z ]+`. Касты вида `::numeric(10,2)` или вложенные скобочные формы
 не матчятся → простой CHECK останется неатрибутованным (безопасно, но неполно).
-Полный `SimpleCheckParser` в IT-4 должен расширить грамматику литералов/кастов.
+**Итог (IT-4)**: грамматика вынесена в `core.checks.CheckGrammar` — typmod `::numeric(10,2)`,
+многословные типы, `::text[]`, скобочные `(0)::numeric(10,2)` принимаются; потребители —
+атрибуция (introspection) и парсер домена (generation), одни и те же выражения из одного места.
 
-### 16. splitTopLevelAnd сломается о MySQL BETWEEN ... AND — учесть в IT-8
+### 16. splitTopLevelAnd сломается о MySQL BETWEEN ... AND — грамматика закрыта в IT-4, ридер IT-8
 `CheckColumnAttribution.splitTopLevelAnd` защищён от AND внутри BETWEEN только проверкой
 «всё выражение целиком матчит BETWEEN-паттерн». Составное выражение вида
 `x BETWEEN 1 AND 5 AND y > 0` расколется по AND из BETWEEN. На PG не воспроизводится
-(PG нормализует BETWEEN в `(x >= 1) AND (x <= 5)` — скобки), но MySQL отдаёт BETWEEN как есть —
-учесть в IT-8 (MySqlDialect/ридер) или в общем парсере IT-4.
+(PG нормализует BETWEEN в `(x >= 1) AND (x <= 5)` — скобки), но MySQL отдаёт BETWEEN как есть.
+**Итог (IT-4)**: `CheckGrammar.splitTopLevelAnd` корректно режет составное BETWEEN+AND одной
+колонки (тест `compoundBetweenWithAndOnSameColumnIsAttributed`); поведение на живом MySQL
+проверить в IT-8 (MySqlDialect/ридер).
 
 ## IT-3 (2026-12-30…2027-01-02, граф зависимостей + generation SPI)
 
@@ -176,3 +180,63 @@ NOT NULL FK → `IllegalStateException` с constraint-именем и schema.tab
 родитель не попадает в order и НЕ становится deferred (обновлять нечего — строки родителя не
 будет), независимо от skipNullableForeignKeys. skip=true НЕ маскирует NOT NULL out-of-schema FK.
 Открыто для IT-6: warnings о пропущенных nullable out-of-schema FK в `ExecutionResult`.
+
+## IT-4 (2027-01-02, генерация значений + core.checks)
+
+Источники: `docs/tasks/ARCH-001/it4-report.md` (фикс clamp-семантики, циклы 1/3 и 2/3),
+`it4-test-report.md` (первичный прогон NEEDS_FIX D1/D2 + оба повторных); код
+`kwombo-core/.../core/{generation,checks}/`. Нумерация сквозная (№1–6 — IT-0, №7–9 — IT-1,
+№10–16 — IT-2, №17–22 — IT-3).
+
+### 23. BigDecimal.equals scale-sensitive — UNIQUE и пересечения требуют нормализации
+SQL UNIQUE на NUMERIC сравнивает числа ЧИСЛЕННО, а `BigDecimal.equals` различает scale
+(1.0 ≠ 1.00 ≠ 1E+0) — без нормализации трекер пропускал бы дубли, которые БД отвергнет.
+Фикс MAJOR-1: `UniquenessTracker.normalize()` — `stripTrailingZeros()` на И lookup, И register
+(односторонняя нормализация ломает сравнение), включая члены составных комбинаций;
+копия null-tolerant (`Collections.unmodifiableList(new ArrayList<>(...))`, не `List.copyOf` —
+nullable член составного UNIQUE даёт null). Сравнения границ — `compareTo`.
+**Остаток (IT-5, MINOR-A)**: `retainAll` в InList∩InList (`GeneratorRegistry.java:186`,
+`SimpleCheckParser.java:127`) всё ещё equals-based — канонизировать перед пересечением.
+
+### 24. Тернарник double:float продвигается к double (JLS 15.25) — упаковка Float недостижима
+`cond ? decimal.doubleValue() : decimal.floatValue()` — numeric conditional expression:
+бинарное числовое продвижение приводит ВСЮ операцию к double, javac вставляет `f2d` на
+float-ветке (подтверждено javap), результат всегда `Double`. Ветка `.floatValue()` семантически
+недостижима как Float → FLOAT/REAL-колонки получали Double (ложная точность + ClassCastException
+у потребителя export). Фикс D2: if/else с раздельными return (или явная упаковка веток в Object).
+Обобщение: тернарник с разными примитивными числовыми типами веток — не «выбор типа», а продвижение.
+
+### 25. Clamp дефолтного диапазона не должен пересекаться с CHECK до пересечения с типом
+Дефолтный домен [-10000, 10000] — предпочтение, не граница. Баг: SMALLINT + `s >= 32760` —
+пересечение дефолта с CHECK пусто → ложный ISE, хотя CHECK ∩ type-bounds = [32760, 32767] валидно.
+Правильный порядок: (1) CHECK ∩ границы ТИПА — жёстко, пусто → IllegalStateException fail-fast;
+(2) дефолтный домен пересекается дополнительно, ТОЛЬКО если результат непуст; иначе генерация
+в CHECK ∩ type-bounds. Единая семантика для integral и decimal (decimal — unscaled BigInteger).
+Побочно: односторонний decimal CHECK вне дефолта вырождается в точку на границе CHECK —
+валидно, но для UNIQUE исчерпаемо (предупреждение планировщика — IT-5); span BIGINT без CHECK
+считать через BigInteger (long-переполнение).
+
+### 26. Распознанный CHECK нельзя молча игнорировать — WARN+fallback либо семантика
+Числовой CHECK на TIMESTAMP/TIME единице-неоднозначен (дни? миллисекунды?). Молчаливый сброс
+сужения нарушил бы принцип AC-16. Принято (MAJOR-2): WARN один раз на колонку (кэш по ColumnMeta)
++ генерация по типу; DATE сохраняет epoch-days трактовку. Смежное решение MINOR-3: merge
+Range+InList — пересечение (compareTo), а не сброс ОБОИХ распознанных CHECK; пустое пересечение
+распознанных constraint'ов → ISE с диагностикой (в т.ч. строковый IN vs числовой Range —
+fail-fast приемлемее тихой генерации мусора, вердикт tester'а цикла 2). «нераспознанное →
+fallback + WARN» относится только к НЕраспознанным паттернам (parse → null).
+
+### 27. '::' искать вне кавычек — посимвольное сканирование с toggle
+`indexOf("::")` резал строковый литерал `'a::b'` как каст. Фикс MINOR-5:
+`indexOfCastOutsideQuotes` сканирует посимвольно, toggle по `'`; SQL-escape `''` переключает
+дважды — остаётся внутри литерала (`'a''::''b'` → значение `a'::'b`). Настоящий каст ПОСЛЕ
+литерала по-прежнему снимается. Любая лексическая операция над SQL-выражением обязана
+учитывать строковые литералы (то же — запятые в IN-списках, AND внутри BETWEEN).
+
+### 28. Boolean-домен — проверять ОБЕ границы для КАЖДОГО значения
+Баг D1: `canBeTrue` смотрел только на max, `canBeFalse` только на min → BOOLEAN + CHECK [2,3]
+молча генерировал случайный boolean. Правильно: значение v допустимо, только если
+`(min == null || min <= v) && (max == null || max >= v)`; оба значения недопустимы → ISE
+«excludes both boolean values» (в т.ч. полностью отрицательный диапазон [-5,-1] — не «только false»).
+IN-ветка аналогично (MINOR-6): truthy() удалён, домен фильтруется по допустимости
+(0 → только false, 1 → только true, IN (0,1) → оба, IN (2,3) → ISE). Обобщение: сужение
+дискретного домена — фильтр по принадлежности КАЖДОГО элемента, не односторонние сравнения.
